@@ -1,0 +1,69 @@
+# Local stack: `docker compose up --build`
+#
+#   API        http://localhost:3000        (docs at /api-docs)
+#   MongoDB    mongodb://localhost:27017/triptribe?directConnection=true
+#   Inngest    http://localhost:8288        (only with `--profile inngest`)
+#
+# Secrets (Clerk, Cloudinary, Anthropic, Google Maps) come from .env, which is optional so the
+# stack boots without it; MONGODB_URI is always overridden to point at the bundled database.
+
+services:
+  mongo:
+    image: mongo:8.0
+    # lib/credits.js and lib/ai/jobs.js use transactions, which MongoDB only allows on a replica
+    # set. A one-node set is enough; the healthcheck initiates it on first boot.
+    command: ["--replSet", "rs0", "--bind_ip_all"]
+    ports:
+      - "27017:27017"
+    volumes:
+      - mongo-data:/data/db
+    healthcheck:
+      test:
+        - CMD
+        - mongosh
+        - --quiet
+        - --eval
+        - "try { rs.status().ok } catch (e) { rs.initiate({ _id: 'rs0', members: [{ _id: 0, host: 'mongo:27017' }] }).ok }"
+      interval: 5s
+      timeout: 10s
+      retries: 20
+      start_period: 10s
+
+  backend:
+    build:
+      context: .
+      target: dev
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      MONGODB_URI: mongodb://mongo:27017/triptribe?replicaSet=rs0
+      PORT: "3000"
+      # Where the Inngest SDK sends events when INNGEST_DEV=1; unused otherwise.
+      INNGEST_BASE_URL: http://inngest:8288
+      # Docker Desktop's bind mounts don't always deliver file events; polling keeps nodemon reliable.
+      CHOKIDAR_USEPOLLING: "true"
+    command: ["npx", "nodemon", "--legacy-watch", "index.js"]
+    ports:
+      - "3000:3000"
+    volumes:
+      - .:/app
+      # Keep the image's Linux node_modules instead of the host's.
+      - /app/node_modules
+    depends_on:
+      mongo:
+        condition: service_healthy
+
+  # Durable AI jobs. Without it, jobs run in-process (lib/inngest.js), which is fine locally.
+  # Run with `docker compose --profile inngest up` and set INNGEST_DEV=1 in .env.
+  inngest:
+    image: inngest/inngest:latest
+    profiles: ["inngest"]
+    command: ["inngest", "dev", "-u", "http://backend:3000/api/inngest"]
+    ports:
+      - "8288:8288"
+    depends_on:
+      - backend
+
+volumes:
+  mongo-data:
