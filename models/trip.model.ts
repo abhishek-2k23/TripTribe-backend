@@ -1,5 +1,8 @@
-import mongoose from "mongoose"
-import crypto from "crypto"
+import crypto from "node:crypto"
+import mongoose, { type HydratedDocument, type InferSchemaType } from "mongoose"
+
+export const TRIP_ROLES = ["owner", "editor", "viewer"] as const
+export type TripRole = (typeof TRIP_ROLES)[number]
 
 const memberSchema = new mongoose.Schema(
   {
@@ -10,13 +13,34 @@ const memberSchema = new mongoose.Schema(
     },
     role: {
       type: String,
-      enum: ["owner", "editor", "viewer"],
+      enum: TRIP_ROLES,
       default: "viewer",
     },
     joinedAt: {
       type: Date,
       default: Date.now,
     },
+  },
+  { _id: false },
+)
+
+const budgetCategoriesSchema = new mongoose.Schema(
+  {
+    Food: { type: Number, default: 1000 },
+    Transport: { type: Number, default: 1000 },
+    Activities: { type: Number, default: 1000 },
+    Hotel: { type: Number, default: 1000 },
+    Shopping: { type: Number, default: 1000 },
+    Other: { type: Number, default: 1000 },
+  },
+  { _id: false },
+)
+
+const budgetSchema = new mongoose.Schema(
+  {
+    total: { type: Number, default: 6000 },
+    currency: { type: String, default: "INR" },
+    categories: { type: budgetCategoriesSchema, default: () => ({}), required: true },
   },
   { _id: false },
 )
@@ -38,8 +62,10 @@ const tripSchema = new mongoose.Schema(
       public_id: String,
     },
 
+    // Generated before validation (below), so every saved trip has one.
     inviteCode: {
       type: String,
+      required: true,
       unique: true,
       index: true,
     },
@@ -56,18 +82,8 @@ const tripSchema = new mongoose.Schema(
       required: true,
     },
     
-    budget: {
-      total: { type: Number, default: 6000 },
-      currency: { type: String, default: "INR" },
-      categories: {
-        Food: { type: Number, default: 1000 },
-        Transport: { type: Number, default: 1000 },
-        Activities: { type: Number, default: 1000 },
-        Hotel: { type: Number, default: 1000 },
-        Shopping: { type: Number, default: 1000 },
-        Other: { type: Number, default: 1000 },
-      }
-    },
+    // Always present: every field has a default, filled in on read for trips stored without one.
+    budget: { type: budgetSchema, default: () => ({}), required: true },
     createdBy: {
       type: mongoose.Schema.Types.ObjectId,
       ref: "User",
@@ -115,21 +131,22 @@ tripSchema.index(
   { unique: true, partialFilterExpression: { clientRef: { $type: "string" } } },
 )
 
-// Generate invite code automatically
-tripSchema.pre("save", function (next) {
+// Generate invite code automatically. Before validation rather than before save, so `required`
+// above holds and insertMany (which validates but doesn't run save hooks) gets one too.
+tripSchema.pre("validate", function () {
   if (!this.inviteCode) {
     this.inviteCode = crypto.randomBytes(4).toString("hex")
   }
-  next()
 })
 
-tripSchema.pre("validate", function (next) {
-  if (this.startDate && this.endDate) {
-    if (this.endDate < this.startDate) {
-      next(new Error("End date cannot be before start date"))
-    }
+tripSchema.pre("validate", function () {
+  if (this.startDate && this.endDate && this.endDate < this.startDate) {
+    throw new Error("End date cannot be before start date")
   }
-  next()
 })
 
-export default mongoose.model("Trip", tripSchema)
+export type TripFields = InferSchemaType<typeof tripSchema>
+export type TripDocument = HydratedDocument<TripFields>
+
+const Trip = mongoose.model("Trip", tripSchema)
+export default Trip
