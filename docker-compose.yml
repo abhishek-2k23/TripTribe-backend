@@ -4,7 +4,7 @@
 #   MongoDB    mongodb://localhost:27017/triptribe?directConnection=true
 #   Inngest    http://localhost:8288        (only with `--profile inngest`)
 #
-# Secrets (Clerk, Cloudinary, Anthropic, Google Maps) come from .env, which is optional so the
+# Secrets (Cloudinary, Anthropic, Google Maps) come from .env, which is optional so the
 # stack boots without it; MONGODB_URI is always overridden to point at the bundled database.
 
 services:
@@ -39,11 +39,13 @@ services:
     environment:
       MONGODB_URI: mongodb://mongo:27017/triptribe?replicaSet=rs0
       PORT: "3000"
+      # Signs session tokens. The fallback is for local use only; set a real one in .env anywhere else.
+      JWT_SECRET: ${JWT_SECRET:-local-dev-only-not-a-secret}
       # Where the Inngest SDK sends events when INNGEST_DEV=1; unused otherwise.
       INNGEST_BASE_URL: http://inngest:8288
       # Docker Desktop's bind mounts don't always deliver file events; polling keeps nodemon reliable.
       CHOKIDAR_USEPOLLING: "true"
-    command: ["npx", "nodemon", "--legacy-watch", "index.js"]
+    command: ["npx", "nodemon", "--legacy-watch", "--ext", "ts,json", "--exec", "node", "index.ts"]
     ports:
       - "3000:3000"
     volumes:

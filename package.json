@@ -2,13 +2,16 @@
   "name": "Trip Planner Backend",
   "version": "1.0.0",
   "description": "Node.js MongoDB server for Sanjay Constructions",
-  "main": "index.js",
+  "main": "index.ts",
   "scripts": {
-    "start": "node index.js",
-    "dev": "nodemon index.js",
+    "start": "node index.ts",
+    "dev": "nodemon --ext ts,json --exec node index.ts",
     "test": "jest",
     "test:watch": "jest --watch",
-    "docs:validate": "node scripts/validate-openapi.js"
+    "docs:validate": "node scripts/validate-openapi.ts",
+    "typecheck": "tsc --noEmit",
+    "smoke": "node scripts/smoke.ts",
+    "lint": "eslint ."
   },
   "keywords": [
     "nodejs",
@@ -21,7 +24,6 @@
   "type": "module",
   "dependencies": {
     "@anthropic-ai/sdk": "^0.125.0",
-    "@clerk/express": "^1.7.76",
     "bcryptjs": "^2.4.3",
     "cloudinary": "^1.41.3",
     "compression": "^1.7.4",
@@ -38,11 +40,26 @@
     "morgan": "^1.10.0",
     "multer": "^2.1.0",
     "multer-storage-cloudinary": "^4.0.0",
-    "socket.io": "^4.8.3"
+    "socket.io": "^4.8.3",
+    "zod": "^4.6.7"
   },
   "devDependencies": {
+    "@types/bcryptjs": "^2.4.6",
+    "@types/compression": "^1.8.1",
+    "@types/cors": "^2.8.19",
+    "@types/express": "^4.17.25",
+    "@types/jsonwebtoken": "^9.0.10",
+    "@types/morgan": "^1.9.10",
+    "@types/multer": "^2.3.0",
+    "@types/node": "^24.19.5",
+    "eslint": "^9.39.5",
     "jest": "^29.7.0",
     "nodemon": "^3.0.2",
-    "supertest": "^6.3.3"
+    "supertest": "^6.3.3",
+    "typescript": "~6.0.3",
+    "typescript-eslint": "^8.76.0"
+  },
+  "engines": {
+    "node": ">=22.18"
   }
 }

@@ -7,38 +7,45 @@ import dotenv from 'dotenv';
 import { Server } from "socket.io";
 import http from "http";
 
-import connectDB from './config/database.js';
-import { describeRateLimits, trustProxy } from './config/rateLimits.js';
-import { apiLimiter, jobLimiter, publicLimiter, syncLimiter } from './middleware/rateLimit.js';
-import { errorHandler } from './middleware/errorHandler.js';
-import { notFound } from './middleware/notFound.js';
-import { clerkMiddleware } from '@clerk/express';
+import connectDB from './config/database.ts';
+import { describeRateLimits, trustProxy } from './config/rateLimits.ts';
+import { apiLimiter, jobLimiter, publicLimiter, syncLimiter } from './middleware/rateLimit.ts';
+import { errorHandler } from './middleware/errorHandler.ts';
+import { notFound } from './middleware/notFound.ts';
 
 // Route Imports
-import healthRoutes from './routes/health.js';
-import userRoutes from './routes/user.routes.js';
-import triproute from './routes/trip.routes.js';
-import itinerary from './routes/itinerary.routes.js';
-import expense from './routes/expense.routes.js';
-import checklistRouter from './routes/checklist.router.js';
-import fileRouter from './routes/uploadRoutes.js';
-import messageRouter from './routes/message.router.js';
-import aiRouter from './routes/ai.routes.js';
-import creditsRouter from './routes/credits.routes.js';
-import syncRouter from './routes/sync.routes.js';
-import deviceRouter from './routes/device.routes.js';
-import placesRouter from './routes/places.routes.js';
-import weatherRouter from './routes/weather.routes.js';
-import templateRouter from './routes/template.routes.js';
-import homeRouter from './routes/home.routes.js';
-import scalarDocsRouter from './docs/scalar.js';
+import healthRoutes from './routes/health.ts';
+import authRoutes from './routes/auth.routes.ts';
+import userRoutes from './routes/user.routes.ts';
+import triproute from './routes/trip.routes.ts';
+import itinerary from './routes/itinerary.routes.ts';
+import expense from './routes/expense.routes.ts';
+import checklistRouter from './routes/checklist.router.ts';
+import fileRouter from './routes/uploadRoutes.ts';
+import messageRouter from './routes/message.router.ts';
+import aiRouter from './routes/ai.routes.ts';
+import creditsRouter from './routes/credits.routes.ts';
+import syncRouter from './routes/sync.routes.ts';
+import deviceRouter from './routes/device.routes.ts';
+import placesRouter from './routes/places.routes.ts';
+import weatherRouter from './routes/weather.routes.ts';
+import templateRouter from './routes/template.routes.ts';
+import homeRouter from './routes/home.routes.ts';
+import scalarDocsRouter from './docs/scalar.ts';
 import { serve as serveInngest } from 'inngest/express';
-import { inngest } from './lib/inngest.js';
-import { inngestFunctions } from './lib/ai/functions.js';
-import { recoverStaleJobs } from './lib/ai/jobs.js';
-import { startPlaceSweep } from './lib/placeFreshness.js';
+import { inngest } from './lib/inngest.ts';
+import { inngestFunctions } from './lib/ai/functions.ts';
+import { recoverStaleJobs } from './lib/ai/jobs.ts';
+import { startPlaceSweep } from './lib/placeFreshness.ts';
 
 dotenv.config();
+
+// Signs every session token (lib/authTokens.js). Without it no one can sign in, so refuse to start
+// rather than fail on the first request. docker-compose.yml supplies a development default.
+if (!process.env.JWT_SECRET) {
+  console.error('❌ JWT_SECRET is not set. Add a long random value to .env.');
+  process.exit(1);
+}
 
 /**
  * Browser origins allowed to call this API (ai-plan §10). `cors()` with no options answers every
@@ -52,7 +59,10 @@ const allowedOrigins = (process.env.CLIENT_URL ?? '')
   .map((origin) => origin.trim())
   .filter(Boolean);
 
-const corsOrigin = (origin, callback) => {
+const corsOrigin = (
+  origin: string | undefined,
+  callback: (err: Error | null, allow?: boolean) => void,
+): void => {
   // No Origin: a mobile app, curl, or a same-origin request. Nothing to check.
   if (!origin) return callback(null, true);
   // Unset CLIENT_URL keeps development open rather than silently breaking a local web client.
@@ -89,7 +99,6 @@ connectDB();
 // Middleware
 app.use(helmet());
 app.use(cors({ origin: corsOrigin, credentials: true }));
-app.use(clerkMiddleware());
 // Only applies to JSON and form bodies - a multipart upload is parsed by multer, not here,
 // so this is not what caps file uploads (see middleware/uploadMiddleware.js for that).
 app.use(express.json({ limit: '25mb' }));
@@ -101,7 +110,7 @@ app.use('/api-docs', scalarDocsRouter);
 
 // Inngest calls back into this endpoint to run AI job steps. It is mounted before the /api rate
 // limiter — Inngest's own requests would otherwise spend one IP's request budget — and it
-// authenticates with Inngest's signing key, not Clerk.
+// authenticates with Inngest's signing key, not a user session.
 app.use('/api/inngest', serveInngest({ client: inngest, functions: inngestFunctions }));
 
 // Rate limiting (design.md D-011). Authenticated traffic is counted per user, so subscribers sharing
@@ -109,6 +118,8 @@ app.use('/api/inngest', serveInngest({ client: inngest, functions: inngestFuncti
 // bucket and are skipped by the general limiter; limits live in config/rateLimits.js.
 app.use('/api/health', publicLimiter);
 app.use('/api/users/sync', publicLimiter);
+// Sign-up and sign-in: per IP, so password guessing is capped.
+app.use('/api/auth', publicLimiter);
 app.use('/api/sync', syncLimiter);
 app.use('/api/ai/jobs', jobLimiter);
 app.use('/api', apiLimiter);
@@ -143,6 +154,7 @@ io.on("connection", (socket) => {
 
 // Routes
 app.use('/api/health', healthRoutes);
+app.use('/api/auth', authRoutes);
 app.use('/api/users', userRoutes);
 app.use("/api/trips", triproute);
 app.use("/api/itinerary", itinerary);

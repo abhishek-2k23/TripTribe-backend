@@ -3,6 +3,30 @@
 Express + MongoDB API for the Trip Tribe web and mobile apps. The full route contract is in
 [`route.md`](route.md); the interactive reference is served at `/api-docs`.
 
+Sign-in is email and password: `POST /api/auth/register` and `/api/auth/login` return a JWT
+session token that every other route takes as `Authorization: Bearer <token>`. Email verification
+isn't implemented yet.
+
+## TypeScript and the API contract
+
+The code is strict TypeScript that Node runs directly (type stripping) — no build step, but it
+needs **Node 22.18 or newer** (the Docker image uses Node 24; set the same on any host).
+
+Every route's request and response shapes are Zod schemas in [`contract/`](contract), the single
+source of truth: requests are validated against them, responses are type-checked against them at
+compile time and validated at runtime outside production, and the web and mobile apps type their
+API calls from a synced copy. How to add or change a route: [`docs/types.md`](docs/types.md).
+
+| Command | Checks |
+|---|---|
+| `npm run typecheck` | `tsc` in strict mode — must be 0 errors |
+| `npm run lint` | no `any`, no `@ts-ignore`, no `!` |
+| `npm run docs:validate` | the contract, the mounted Express routes and `/api-docs` list the same routes |
+| `npm run smoke` | end-to-end pass over the API against a running server (writes test data) |
+
+After changing `contract/`, run `npm run contract:sync` in `../TripTribe-frontend` and
+`../TripTribe-Mobile`.
+
 ## Run locally with Docker
 
 Needs Docker Desktop running.
@@ -28,7 +52,7 @@ else is read from `.env`:
 
 | Var | Without it |
 |---|---|
-| `CLERK_PUBLISHABLE_KEY`, `CLERK_SECRET_KEY` | **Every route answers 500**, `/api/health` included — `clerkMiddleware()` runs on all requests. Use the same Clerk instance as the web and mobile apps. |
+| `JWT_SECRET` | Signs sign-in tokens. Under Docker a development default is used; anywhere else the server refuses to start without it. Changing it signs everyone out. |
 | `CLOUDINARY_*` | File and cover uploads fail. |
 | `ANTHROPIC_API_KEY` | AI trip planning fails. |
 | `GOOGLE_MAPS_SERVER_KEY` | Places, maps and AI plans answer 503. |
@@ -63,7 +87,7 @@ docker compose down -v                # stop and wipe the database
 
 ```bash
 npm install
-cp .env.example .env    # MONGODB_URI must point at a replica set (Atlas works)
+cp .env.example .env    # set JWT_SECRET; MONGODB_URI must point at a replica set (Atlas works)
 npm run dev
 ```
 
