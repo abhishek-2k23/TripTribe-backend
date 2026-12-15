@@ -1,4 +1,6 @@
-import mongoose from "mongoose";
+// models/aiMessage.model.ts
+
+import mongoose, { type HydratedDocument, type InferSchemaType } from "mongoose";
 
 const aiMessageSchema = new mongoose.Schema(
   {
@@ -15,4 +17,8 @@ const aiMessageSchema = new mongoose.Schema(
 
 aiMessageSchema.index({ thread: 1, createdAt: 1 });
 
-export default mongoose.model("AiMessage", aiMessageSchema);
+export type AiMessageFields = InferSchemaType<typeof aiMessageSchema>;
+export type AiMessageDocument = HydratedDocument<AiMessageFields>;
+
+const AiMessage = mongoose.model("AiMessage", aiMessageSchema);
+export default AiMessage;

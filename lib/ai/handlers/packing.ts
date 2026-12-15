@@ -1,31 +1,39 @@
+// lib/ai/handlers/packing.ts
+//
 // Packing and preparation suggestions for a trip. Returned for review — nothing is added to the
 // checklist until a member adds items through the normal checklist route.
 
-import { callStructured } from "../client.js";
-import { loadTripSnapshot, weatherForTrip } from "../context.js";
-import { PACKING_PROMPT_V1 } from "../prompts.js";
-import { PACKING_SCHEMA } from "../schemas.js";
-import { loadJob } from "./shared.js";
+import { z } from "zod";
 
-const normalize = (text) => text.toLowerCase().replace(/\s+/g, " ").trim();
+import { AiWeatherDay, type PackingResult } from "../../../contract/ai.ts";
+import { callStructured } from "../client.ts";
+import { loadTripSnapshot, TripSnapshot, weatherForTrip } from "../context.ts";
+import { JobFailure } from "../errors.ts";
+import { PACKING_OUTPUT, PackingOutput } from "../schemas.ts";
+import { PACKING_PROMPT_V1 } from "../prompts.ts";
+import { type JobHandler, loadJob } from "./shared.ts";
 
-export async function packingHandler({ jobId, step, runStep }) {
+const normalize = (text: string) => text.toLowerCase().replace(/\s+/g, " ").trim();
+
+export const packingHandler: JobHandler<PackingResult> = async ({ jobId, step, runStep }) => {
   const job = await loadJob(step, jobId);
+  const tripId = job.trip;
+  if (!tripId) throw new JobFailure("TRIP_NOT_FOUND", "This trip no longer exists.");
 
-  const trip = await runStep("context", async () => ({ value: await loadTripSnapshot(job.trip) }));
+  const trip = await runStep("context", TripSnapshot, async () => ({ value: await loadTripSnapshot(tripId) }));
 
-  const weather = await runStep("weather", async () => {
+  const weather = await runStep("weather", z.array(AiWeatherDay), async () => {
     try {
       const result = await weatherForTrip(trip);
       return { value: result.days, apiCalls: { weather: result.calls, places: result.placesCalls } };
     } catch (error) {
       // Suggestions are still useful without weather.
-      console.warn(`[ai] weather unavailable for job ${jobId}:`, error.message);
+      console.warn(`[ai] weather unavailable for job ${jobId}:`, error instanceof Error ? error.message : error);
       return { value: [] };
     }
   });
 
-  const suggestion = await runStep("suggest", async () => {
+  const suggestion = await runStep("suggest", PackingOutput, async () => {
     const input = {
       destination: trip.place?.name ?? trip.location,
       startDate: trip.startDate,
@@ -33,7 +41,7 @@ export async function packingHandler({ jobId, step, runStep }) {
       travellers: trip.memberCount,
       weather,
       activities: trip.itinerary.flatMap((day) =>
-        day.activities.map((activity) => ({ date: day.date, title: activity.title, type: activity.type }))
+        day.activities.map((activity) => ({ date: day.date, title: activity.title, type: activity.type })),
       ),
       alreadyOnChecklist: trip.checklist.flatMap((category) => category.items),
     };
@@ -41,7 +49,7 @@ export async function packingHandler({ jobId, step, runStep }) {
       step: "packing",
       system: PACKING_PROMPT_V1,
       messages: [{ role: "user", content: JSON.stringify(input) }],
-      schema: PACKING_SCHEMA,
+      output: PACKING_OUTPUT,
     });
     return { value: data, usage: [usage] };
   });
@@ -60,4 +68,4 @@ export async function packingHandler({ jobId, step, runStep }) {
     .filter((category) => category.name && category.items.length);
 
   return { tripId: trip.id, categories, weather };
-}
+};

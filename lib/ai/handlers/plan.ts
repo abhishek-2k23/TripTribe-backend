@@ -1,50 +1,88 @@
+// lib/ai/handlers/plan.ts
+//
 // A day-by-day plan for an existing trip (ai-plan §7.2). The output is an ItineraryProposal that
 // members review and accept per activity — never a direct write to the itinerary (design.md D-037).
 
-import AiJob from "../../../models/aiJob.model.js";
-import ItineraryProposal from "../../../models/itineraryProposal.model.js";
-import Trip from "../../../models/trip.model.js";
-import { computeLegMinutes, resolveDestination } from "../../places.js";
-import { estimateBudget } from "../budget.js";
-import { compactCandidates, gatherCandidates } from "../candidates.js";
-import { callStructured } from "../client.js";
-import { loadTripSnapshot, weatherForTrip } from "../context.js";
-import { JobFailure } from "../errors.js";
-import { DRAFT_PROMPT_V1, INTENT_PROMPT_V1, REPAIR_PROMPT_V1 } from "../prompts.js";
-import { DRAFT_SCHEMA, INTENT_SCHEMA, REPAIR_SCHEMA } from "../schemas.js";
-import { deriveTheme } from "../../theme.js";
-import { sanitizeDraft, sortByTime, validateItinerary } from "../validate.js";
-import { loadJob } from "./shared.js";
+import { z } from "zod";
 
-const weekday = (date) => new Date(`${date}T00:00:00Z`).toLocaleDateString("en-US", { weekday: "long", timeZone: "UTC" });
+import { AiWeatherDay, BudgetEstimate, type PlanResult } from "../../../contract/ai.ts";
+import { Id } from "../../../contract/http.ts";
+import AiJob from "../../../models/aiJob.model.ts";
+import ItineraryProposal from "../../../models/itineraryProposal.model.ts";
+import Trip from "../../../models/trip.model.ts";
+import { computeLegMinutes, resolveDestination } from "../../places.ts";
+import { deriveTheme } from "../../theme.ts";
+import { estimateBudget } from "../budget.ts";
+import { Candidate, compactCandidates, gatherCandidates } from "../candidates.ts";
+import { callStructured } from "../client.ts";
+import { loadTripSnapshot, PlaceSnapshot, TripSnapshot, weatherForTrip } from "../context.ts";
+import { JobFailure } from "../errors.ts";
+import { memo } from "../runner.ts";
+import { DRAFT_PROMPT_V1, INTENT_PROMPT_V1, REPAIR_PROMPT_V1 } from "../prompts.ts";
+import {
+  DRAFT_OUTPUT,
+  type DraftDay,
+  DraftOutput,
+  INTENT_OUTPUT,
+  IntentOutput,
+  REPAIR_OUTPUT,
+} from "../schemas.ts";
+import type { AiUsage } from "../client.ts";
+import { type DayProblems, type LegMinutesByDay, sanitizeDraft, sortByTime, validateItinerary } from "../validate.ts";
+import { type JobHandler, loadJob } from "./shared.ts";
+
+/** What `POST /ai/plan` stored on the job. */
+const PlanJobInput = z.object({ request: z.string().nullish() });
+
+const DayProblemsSchema = z.record(z.string(), z.array(z.string()));
+const LegsSchema = z.record(z.string(), z.array(z.number()));
+
+const Checked = z.object({ valid: z.boolean(), dayProblems: DayProblemsSchema, legs: LegsSchema });
+const Repaired = z.object({ draft: DraftOutput, legs: LegsSchema, dayProblems: DayProblemsSchema });
+
+const weekday = (date: string) =>
+  new Date(`${date}T00:00:00Z`).toLocaleDateString("en-US", { weekday: "long", timeZone: "UTC" });
+
+const messageOf = (error: unknown) => (error instanceof Error ? error.message : String(error));
 
 /** Driving minutes between consecutive known stops, for the given dates. */
-async function legsFor(draft, candidatesById, dates) {
-  const byDay = {};
+async function legsFor(
+  draft: { days: readonly DraftDay[] },
+  candidatesById: ReadonlyMap<string, Candidate>,
+  dates: readonly string[],
+): Promise<{ byDay: LegMinutesByDay; calls: number }> {
+  const byDay: LegMinutesByDay = {};
   let calls = 0;
   for (const day of draft.days) {
     if (!dates.includes(day.date)) continue;
-    const stops = sortByTime(day.activities)
-      .map((activity) => candidatesById.get(activity.placeId))
-      .filter(Boolean);
+    const stops = sortByTime(day.activities).flatMap((activity) => {
+      const stop = candidatesById.get(activity.placeId);
+      return stop ? [stop] : [];
+    });
     if (stops.length < 2) continue;
     calls += 1;
     try {
-      byDay[day.date] = await computeLegMinutes(stops);
+      const legs: unknown = await computeLegMinutes(stops);
+      byDay[day.date] = z.array(z.number()).parse(legs);
     } catch (error) {
-      if (error.retryable) throw error;
+      if (typeof error === "object" && error !== null && "retryable" in error && error.retryable) throw error;
       // A route that can't be computed leaves that day's timing unchecked rather than failing the plan.
-      console.warn(`[ai] routes unavailable for ${day.date}:`, error.message);
+      console.warn(`[ai] routes unavailable for ${day.date}:`, messageOf(error));
     }
   }
   return { byDay, calls };
 }
 
-export async function planHandler({ jobId, step, runStep }) {
+export const planHandler: JobHandler<PlanResult> = async ({ jobId, step, runStep }) => {
   const job = await loadJob(step, jobId);
-  const trip = await step.run("load-trip", () => loadTripSnapshot(job.trip));
+  const tripId = job.trip;
+  if (!tripId) throw new JobFailure("TRIP_NOT_FOUND", "This trip no longer exists.");
+  const parsedInput = PlanJobInput.safeParse(job.input);
+  const request = parsedInput.success ? (parsedInput.data.request ?? "") : "";
 
-  const intent = await runStep("intent", async () => {
+  const trip = await memo(step, "load-trip", TripSnapshot, () => loadTripSnapshot(tripId));
+
+  const intent = await runStep("intent", IntentOutput, async () => {
     const input = {
       trip: {
         destination: trip.location,
@@ -54,41 +92,42 @@ export async function planHandler({ jobId, step, runStep }) {
         travellers: trip.memberCount,
         budget: trip.budget,
       },
-      request: job.input.request || "Plan the whole trip.",
+      request: request || "Plan the whole trip.",
     };
     const { data, usage } = await callStructured({
       step: "intent",
       system: INTENT_PROMPT_V1,
       messages: [{ role: "user", content: JSON.stringify(input) }],
-      schema: INTENT_SCHEMA,
+      output: INTENT_OUTPUT,
     });
     return { value: data, usage: [usage] };
   });
 
-  const destination = await runStep("destination", async () => {
+  const destination = await runStep("destination", PlaceSnapshot, async () => {
     if (trip.place?.placeId && Number.isFinite(trip.place.lat)) return { value: trip.place };
-    const place = await resolveDestination(trip.location);
-    if (!place) {
+    const resolved: unknown = await resolveDestination(trip.location);
+    const place = PlaceSnapshot.safeParse(resolved);
+    if (!resolved || !place.success) {
       throw new JobFailure(
         "DESTINATION_NOT_FOUND",
-        `Couldn't find "${trip.location}" on the map. Check the trip's location and try again.`
+        `Couldn't find "${trip.location}" on the map. Check the trip's location and try again.`,
       );
     }
-    await Trip.updateOne({ _id: trip.id }, { $set: { place } });
-    return { value: place, apiCalls: { places: 1 } };
+    await Trip.updateOne({ _id: trip.id }, { $set: { place: resolved } });
+    return { value: place.data, apiCalls: { places: 1 } };
   });
 
-  const weather = await runStep("weather", async () => {
+  const weather = await runStep("weather", z.array(AiWeatherDay), async () => {
     try {
       const result = await weatherForTrip({ ...trip, place: destination });
       return { value: result.days, apiCalls: { weather: result.calls } };
     } catch (error) {
-      console.warn(`[ai] weather unavailable for job ${jobId}:`, error.message);
+      console.warn(`[ai] weather unavailable for job ${jobId}:`, messageOf(error));
       return { value: [] };
     }
   });
 
-  const candidates = await runStep("places", async () => {
+  const candidates = await runStep("places", z.array(Candidate), async () => {
     const { candidates: found, calls } = await gatherCandidates({
       destination,
       intent,
@@ -98,20 +137,18 @@ export async function planHandler({ jobId, step, runStep }) {
     if (found.length < minimum) {
       throw new JobFailure(
         "NOT_ENOUGH_PLACES",
-        `Found only ${found.length} places around ${destination.name} — not enough for a ${trip.dayIds.length}-day plan.`
+        `Found only ${found.length} places around ${destination.name} — not enough for a ${trip.dayIds.length}-day plan.`,
       );
     }
-    await Trip.updateOne(
-      { _id: trip.id },
-      { $set: { theme: deriveTheme({ destination, candidates: found, startDate: trip.startDate }) } }
-    );
+    const theme: unknown = deriveTheme({ destination, candidates: found, startDate: trip.startDate });
+    await Trip.updateOne({ _id: trip.id }, { $set: { theme } });
     return { value: found, apiCalls: { places: calls } };
   });
 
   const candidatesById = new Map(candidates.map((candidate) => [candidate.placeId, candidate]));
   const candidateList = compactCandidates(candidates);
 
-  let draft = await runStep("draft", async () => {
+  let draft = await runStep("draft", DraftOutput, async () => {
     const input = {
       destination: { name: destination.name, address: destination.address },
       dates: trip.dayIds.map((date, index) => ({
@@ -135,12 +172,12 @@ export async function planHandler({ jobId, step, runStep }) {
       step: "draft",
       system: DRAFT_PROMPT_V1,
       messages: [{ role: "user", content: JSON.stringify(input) }],
-      schema: DRAFT_SCHEMA,
+      output: DRAFT_OUTPUT,
     });
     return { value: data, usage: [usage] };
   });
 
-  const checked = await runStep("validate", async () => {
+  const checked = await runStep("validate", Checked, async () => {
     const legs = await legsFor(draft, candidatesById, trip.dayIds);
     const result = validateItinerary({
       draft,
@@ -155,14 +192,17 @@ export async function planHandler({ jobId, step, runStep }) {
     return { value: { ...result, legs: legs.byDay }, apiCalls: { routes: legs.calls } };
   });
 
-  let legMinutesByDay = checked.legs;
-  let dayProblems = checked.dayProblems;
+  let legMinutesByDay: LegMinutesByDay = checked.legs;
+  let dayProblems: DayProblems = checked.dayProblems;
 
   if (!checked.valid) {
-    const repaired = await runStep("repair", async () => {
-      const usage = [];
-      const days = new Map(draft.days.map((day) => [day.date, day]));
-      const failingDates = Object.keys(checked.dayProblems).filter((date) => trip.dayIds.includes(date)).sort();
+    const current = draft;
+    const repaired = await runStep("repair", Repaired, async () => {
+      const usage: AiUsage[] = [];
+      const days = new Map(current.days.map((day) => [day.date, day]));
+      const failingDates = Object.keys(checked.dayProblems)
+        .filter((date) => trip.dayIds.includes(date))
+        .sort();
 
       // One day at a time, so each call can read the previous call's prompt-cache write.
       for (const date of failingDates) {
@@ -183,13 +223,19 @@ export async function planHandler({ jobId, step, runStep }) {
           step: "repair",
           system: REPAIR_PROMPT_V1,
           messages: [{ role: "user", content: JSON.stringify(input) }],
-          schema: REPAIR_SCHEMA,
+          output: REPAIR_OUTPUT,
         });
         usage.push(callUsage);
         days.set(date, { ...data, date });
       }
 
-      const next = { ...draft, days: trip.dayIds.map((id) => days.get(id)).filter(Boolean) };
+      const next = {
+        ...current,
+        days: trip.dayIds.flatMap((id) => {
+          const day = days.get(id);
+          return day ? [day] : [];
+        }),
+      };
       const legs = await legsFor(next, candidatesById, failingDates);
       const mergedLegs = { ...checked.legs, ...legs.byDay };
       const recheck = validateItinerary({
@@ -215,7 +261,7 @@ export async function planHandler({ jobId, step, runStep }) {
     throw new JobFailure("PLAN_INVALID", "Couldn't build a plan that passes our checks. Your credits were refunded.");
   }
 
-  const budgetEstimate = await runStep("budget", async () => ({
+  const budgetEstimate = await runStep("budget", BudgetEstimate, async () => ({
     value: estimateBudget({
       days: plan.days,
       partySize: trip.memberCount,
@@ -224,16 +270,18 @@ export async function planHandler({ jobId, step, runStep }) {
     }),
   }));
 
-  const proposalId = await runStep("proposal", async () => {
+  const summary = draft.summary;
+  const gaps = draft.gaps;
+  const proposalId = await runStep("proposal", Id, async () => {
     const proposal = await ItineraryProposal.create({
       trip: trip.id,
       job: jobId,
       createdBy: job.user,
-      request: job.input.request ?? "",
-      summary: draft.summary,
+      request,
+      summary,
       pace: intent.pace,
       days: plan.days,
-      gaps: draft.gaps ?? [],
+      gaps,
       warnings: plan.warnings,
       weather,
       budgetEstimate,
@@ -243,4 +291,4 @@ export async function planHandler({ jobId, step, runStep }) {
   });
 
   return { tripId: trip.id, proposalId };
-}
+};

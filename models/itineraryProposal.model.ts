@@ -1,4 +1,8 @@
-import mongoose from "mongoose";
+// models/itineraryProposal.model.ts
+
+import mongoose, { type HydratedDocument, type InferSchemaType } from "mongoose";
+
+import { ACTIVITY_TYPES } from "../contract/itinerary.ts";
 
 /**
  * An AI-drafted plan for a trip. It never changes the itinerary by itself: members review it and
@@ -23,7 +27,7 @@ const proposedActivitySchema = new mongoose.Schema({
   time: { type: String },
   type: {
     type: String,
-    enum: ["Flight", "Hotel", "Food", "Sightseeing", "Activity", "Shopping", "Transport", "Other"],
+    enum: ACTIVITY_TYPES,
     default: "Activity",
   },
   estCostPerPerson: { type: Number, default: 0 },
@@ -86,4 +90,15 @@ const itineraryProposalSchema = new mongoose.Schema(
 
 itineraryProposalSchema.index({ trip: 1, createdAt: -1 });
 
-export default mongoose.model("ItineraryProposal", itineraryProposalSchema);
+/**
+ * `weather` and `budgetEstimate` are Mixed, written by the plan job (lib/ai/handlers/plan.ts) in the
+ * contract's AiWeatherDay[] and BudgetEstimate shapes. `unknown` here, so readers parse them.
+ */
+export type ItineraryProposalFields = Omit<InferSchemaType<typeof itineraryProposalSchema>, "weather" | "budgetEstimate"> & {
+  weather: unknown;
+  budgetEstimate: unknown;
+};
+export type ItineraryProposalDocument = HydratedDocument<ItineraryProposalFields>;
+
+const ItineraryProposal = mongoose.model<ItineraryProposalFields>("ItineraryProposal", itineraryProposalSchema);
+export default ItineraryProposal;

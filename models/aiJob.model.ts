@@ -1,4 +1,8 @@
-import mongoose from "mongoose";
+// models/aiJob.model.ts
+
+import mongoose, { type HydratedDocument, type InferSchemaType } from "mongoose";
+
+import { AI_JOB_KINDS, AI_JOB_STATUSES, AI_STEP_STATUSES } from "../contract/ai.ts";
 
 /**
  * One AI action — a chat reply, a packing list, a receipt scan or a trip plan — run as a background
@@ -8,7 +12,7 @@ const stepSchema = new mongoose.Schema(
   {
     key: { type: String, required: true },
     label: { type: String },
-    status: { type: String, enum: ["pending", "running", "done", "skipped", "failed"], default: "pending" },
+    status: { type: String, enum: AI_STEP_STATUSES, default: "pending" },
     startedAt: Date,
     finishedAt: Date,
   },
@@ -32,10 +36,10 @@ const usageSchema = new mongoose.Schema(
 const aiJobSchema = new mongoose.Schema(
   {
     user: { type: mongoose.Schema.Types.ObjectId, ref: "User", required: true },
-    kind: { type: String, enum: ["chat", "packing", "receipt", "plan"], required: true },
+    kind: { type: String, enum: AI_JOB_KINDS, required: true },
     status: {
       type: String,
-      enum: ["queued", "running", "succeeded", "failed", "cancelled"],
+      enum: AI_JOB_STATUSES,
       default: "queued",
     },
     trip: { type: mongoose.Schema.Types.ObjectId, ref: "Trip", default: null },
@@ -68,4 +72,15 @@ aiJobSchema.index({ user: 1, createdAt: -1 });
 aiJobSchema.index({ status: 1, updatedAt: 1 });
 aiJobSchema.index({ trip: 1, kind: 1, status: 1 });
 
-export default mongoose.model("AiJob", aiJobSchema);
+/**
+ * `input` and `result` are Mixed: what a job was asked and what it produced, per kind. They're
+ * `unknown` here so every reader parses them (lib/ai/handlers, controllers/ai.controller.ts).
+ */
+export type AiJobFields = Omit<InferSchemaType<typeof aiJobSchema>, "input" | "result"> & {
+  input: unknown;
+  result: unknown;
+};
+export type AiJobDocument = HydratedDocument<AiJobFields>;
+
+const AiJob = mongoose.model<AiJobFields>("AiJob", aiJobSchema);
+export default AiJob;

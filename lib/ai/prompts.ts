@@ -1,4 +1,4 @@
-// lib/ai/prompts.js
+// lib/ai/prompts.ts
 //
 // Frozen, versioned system prompts (design.md D-033). Any byte change invalidates the prompt cache
 // for every job, and changes behaviour for every user — so edit deliberately: bump the version

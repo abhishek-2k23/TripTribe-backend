@@ -1,4 +1,6 @@
-import mongoose from "mongoose";
+// models/aiThread.model.ts
+
+import mongoose, { type HydratedDocument, type InferSchemaType } from "mongoose";
 
 /** A conversation with the AI assistant. Optionally linked to a trip, whose details give it context. */
 const aiThreadSchema = new mongoose.Schema(
@@ -13,4 +15,8 @@ const aiThreadSchema = new mongoose.Schema(
 
 aiThreadSchema.index({ user: 1, lastMessageAt: -1 });
 
-export default mongoose.model("AiThread", aiThreadSchema);
+export type AiThreadFields = InferSchemaType<typeof aiThreadSchema>;
+export type AiThreadDocument = HydratedDocument<AiThreadFields>;
+
+const AiThread = mongoose.model("AiThread", aiThreadSchema);
+export default AiThread;

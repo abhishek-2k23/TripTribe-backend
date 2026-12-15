@@ -1,4 +1,4 @@
-// lib/inngest.js
+// lib/inngest.ts
 //
 // Inngest runs AI jobs as durable, individually retried steps (design.md D-038).
 //
@@ -9,9 +9,11 @@
 
 import { Inngest } from "inngest";
 
+import type { AiJobRunner } from "../contract/ai.ts";
+
 export const AI_JOB_EVENT = "ai/job.requested";
 
 export const inngest = new Inngest({ id: "triptribe-backend" });
 
-export const jobRunnerMode = () =>
+export const jobRunnerMode = (): AiJobRunner =>
   process.env.INNGEST_EVENT_KEY || process.env.INNGEST_DEV ? "inngest" : "inline";

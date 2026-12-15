@@ -1,4 +1,6 @@
-import mongoose from "mongoose";
+// models/aiUpload.model.ts
+
+import mongoose, { type HydratedDocument, type InferSchemaType } from "mongoose";
 
 /**
  * A receipt image waiting to be read. Deleted as soon as the job reads it, and expired by a TTL
@@ -17,4 +19,8 @@ const aiUploadSchema = new mongoose.Schema(
 
 aiUploadSchema.index({ expiresAt: 1 }, { expireAfterSeconds: 0 });
 
-export default mongoose.model("AiUpload", aiUploadSchema);
+export type AiUploadFields = InferSchemaType<typeof aiUploadSchema>;
+export type AiUploadDocument = HydratedDocument<AiUploadFields>;
+
+const AiUpload = mongoose.model("AiUpload", aiUploadSchema);
+export default AiUpload;

@@ -1,4 +1,4 @@
-// lib/ai/config.js
+// lib/ai/config.ts
 //
 // One place for model choice, effort, credit prices and job progress steps.
 //
@@ -6,7 +6,15 @@
 // model replaces one only after the eval shows it holds quality — change it here, nowhere else.
 // Credit prices are provisional until real job costs are measured (design.md D-042).
 
+import type { AiJobKind, AiStepStatus } from "../../contract/ai.ts";
+
 export const MODEL = "claude-opus-5";
+
+interface StepConfig {
+  model: string;
+  effort: "low" | "medium" | "high";
+  maxTokens: number;
+}
 
 export const STEP_CONFIG = {
   intent: { model: MODEL, effort: "low", maxTokens: 4000 },
@@ -16,7 +24,10 @@ export const STEP_CONFIG = {
   // Non-streaming keeps the structured-output parse helper; 16K stays inside SDK request timeouts.
   draft: { model: MODEL, effort: "medium", maxTokens: 16000 },
   repair: { model: MODEL, effort: "low", maxTokens: 8000 },
-};
+} as const satisfies Record<string, StepConfig>;
+
+/** A Claude call within a job; each has its own model settings. */
+export type AiStep = keyof typeof STEP_CONFIG;
 
 export const FREE_MONTHLY_CREDITS = 50;
 
@@ -24,23 +35,33 @@ export const CREDIT_COST = {
   chat: 1,
   receipt: 1,
   packing: 2,
-};
+} as const;
 
 export const PLAN = {
   baseCredits: 20,
   baseDays: 5,
   extraDayCredits: 4,
   maxDays: 14,
-};
+} as const;
 
-export const planCredits = (days) =>
+export const planCredits = (days: number): number =>
   PLAN.baseCredits + Math.max(0, days - PLAN.baseDays) * PLAN.extraDayCredits;
 
 export const aiConfigured = () => Boolean(process.env.ANTHROPIC_API_KEY);
 export const plannerConfigured = () => Boolean(process.env.GOOGLE_MAPS_SERVER_KEY);
 
+export interface JobStepTemplate {
+  key: string;
+  label: string;
+}
+
+/** A job's progress step as it's stored (models/aiJob.model.ts). */
+export interface JobStepRecord extends JobStepTemplate {
+  status: AiStepStatus;
+}
+
 /** Progress steps shown to the user, in order, per job kind. */
-export const JOB_STEPS = {
+export const JOB_STEPS: Record<AiJobKind, readonly JobStepTemplate[]> = {
   chat: [
     { key: "context", label: "Reading the conversation" },
     { key: "reply", label: "Writing a reply" },
