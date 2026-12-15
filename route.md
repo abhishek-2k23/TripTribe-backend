@@ -17,15 +17,13 @@ In a deployed environment, replace `http://localhost:3000` with the deployed bac
 
 ### Authentication
 
-Unless a route is explicitly marked **Public**, send a Clerk session JWT:
+Sign-in is email and password. `POST /auth/register` or `POST /auth/login` returns a session token (a JWT, valid for 30 days). Unless a route is explicitly marked **Public**, send it:
 
 ```http
-Authorization: Bearer <clerk-session-jwt>
+Authorization: Bearer <session-token>
 ```
 
-Authenticated handlers resolve the Clerk identity to a local MongoDB `User`. After the first Clerk sign-in, call `POST /users/sync`. If the Clerk identity is valid but no matching local user exists, protected routes return `404` with `{"message":"User not found in DB"}`.
-
-`POST /users/sync` is the one route that deliberately runs without `protect` — it is what creates the local user that `protect` looks up — so it checks the Clerk session directly instead. Without a valid session it returns `401`.
+A missing, invalid or expired token, or one for a deleted account, gets `401`; clients should sign in again. Email verification is not implemented yet.
 
 Every route that names a trip also requires the caller to be a member of that trip. The trip is resolved from the URL, or from the itinerary day when a request names one, so pairing another trip's id with a day you can reach does not work. A non-member gets `403`.
 
@@ -110,7 +108,7 @@ Common status codes are:
 | `200` | Successful read, update, action, or raw upload |
 | `201` | Resource created |
 | `400` | Invalid input, validation failure, duplicate, or invalid state |
-| `401` | Missing or invalid Clerk authentication |
+| `401` | Missing, invalid or expired session token |
 | `403` | Not a trip member or insufficient trip role |
 | `404` | Resource or local user not found |
 | `429` | Rate limit exceeded |
@@ -169,7 +167,6 @@ Includes all `UserSummary` fields.
 
 | Field | Type | Required | Notes |
 | --- | --- | --- | --- |
-| `clerkId` | string | Yes | Clerk user identifier |
 | `isActive` | boolean | Yes | Defaults to `true` |
 | `createdAt` | `DateTime` | Yes | Mongoose timestamp |
 | `updatedAt` | `DateTime` | Yes | Mongoose timestamp |
@@ -422,7 +419,9 @@ Pass `resourceType`, `deliveryType` and `format` through to `/files/finalize` un
 | --- | --- | --- | --- |
 | GET | `/health` | Public | `200 Health` |
 | GET | `/health/detailed` | Public | `200 DetailedHealth` |
-| POST | `/users/sync` | Clerk identity required | `200/201 User` |
+| POST | `/auth/register` | Public | `201 AuthSession` |
+| POST | `/auth/login` | Public | `200 AuthSession` |
+| POST | `/users/sync` | Authenticated | `200 User` |
 | GET | `/users/me` | Authenticated | `200 User` |
 | PUT | `/users/update` | Authenticated | `200 User` |
 | DELETE | `/users/me` | Authenticated | `200 deletion summary` |
@@ -496,20 +495,36 @@ Public runtime health snapshot. No parameters or request body.
 
 Errors: `500`.
 
+## Auth routes
+
+Both are **Public** and rate limited per IP. They answer `{ success: true, data: AuthSession }`, where `AuthSession` is `{ token: string, user: User }`.
+
+### `POST /auth/register`
+
+Creates an account and signs it in.
+
+- Body: `{ name, email, password }`. `name` is required; `email` is trimmed and lowercased; `password` needs at least 8 characters (bcrypt reads at most 72 bytes).
+- `201`: `AuthSession`.
+- `400`: missing name, invalid email or short password, with a `message`.
+- `409`: an account with this email already exists.
+
+### `POST /auth/login`
+
+- Body: `{ email, password }`.
+- `200`: `AuthSession`.
+- `401`: `"Incorrect email or password."` — the same for an unknown email and a wrong password.
+
 ## User routes
 
 ### `POST /users/sync`
 
-Creates the local MongoDB user from the current Clerk user, or returns the existing local user.
+Returns the signed-in user. The user is created at sign-up; clients call this after sign-in to load the profile.
 
-- Authentication: valid Clerk identity required.
+- Authentication: required.
 - Parameters: none.
 - Request body: none.
-- `200`: `{ success: true, data: User }` when the user exists.
-- `201`: `{ success: true, data: User }` when created.
-- Errors: `400`, `401`, `404`, `500`.
-
-The created `email`, `name`, and `imageUrl` are read directly from Clerk. See the authentication warning near the top of this file for current unauthenticated behavior.
+- `200`: `{ success: true, data: User }`.
+- Errors: `401`, `500`.
 
 ### `GET /users/me`
 
@@ -553,8 +568,7 @@ What happens, in order:
 1. **Trips.** Trips where the user is the only member are deleted with their itinerary, expenses, checklist, files, messages and Cloudinary assets. In a shared trip the user owns (with no other owner), ownership passes to the longest-standing editor, or the longest-standing member if there are no editors. The user is removed from every trip's `members`.
 2. **Own content.** Their discussion messages, activity comments, checklist ticks (`completedBy`) and uploaded files (record and Cloudinary asset) are deleted.
 3. **Shared expenses are kept.** Other members' balances depend on them, so they stay, attributed to the anonymized user.
-4. **Anonymization.** The `User` document is kept so every reference stays valid: `name` becomes `Deleted user`, `email` becomes `deleted+<id>@deleted.invalid`, `clerkId` becomes `deleted:<id>`, `imageUrl` is removed and `isActive` is `false`.
-5. **Clerk.** The Clerk user is deleted.
+4. **Anonymization.** The `User` document is kept so every reference stays valid: `name` becomes `Deleted user`, `email` becomes `deleted+<id>@deleted.invalid`, the password hash and `imageUrl` are removed and `isActive` is `false`, so the account can no longer sign in and existing tokens get `401`. The email can be used for a new account.
 
 **`200` response:** `{ success: true, message: "Account deleted", data }` where `data` is:
 
@@ -567,10 +581,9 @@ What happens, in order:
 | `filesDeleted` | integer |
 | `expensesKept` | integer |
 | `assetsDestroyed` | integer; Cloudinary cleanup is best effort |
-| `signInAccountDeleted` | boolean |
+| `signInAccountDeleted` | boolean; always `true` |
 
-- `502`: the data steps finished but deleting the Clerk user failed; same `data` shape with `signInAccountDeleted: false`. Signing in again creates a fresh empty local user, and calling this route again finishes the deletion.
-- Errors: `401`, `404`, `500`, `502`.
+- Errors: `401`, `500`.
 
 ### `GET /users/me/export`
 
@@ -1044,7 +1057,7 @@ Example with cURL:
 
 ```bash
 curl -X POST "http://localhost:3000/api/files/upload-raw" \
-  -H "Authorization: Bearer <clerk-session-jwt>" \
+  -H "Authorization: Bearer <session-token>" \
   -F "file=@flight-tickets.pdf"
 ```
 
@@ -1238,7 +1251,7 @@ The latest 100 entries of your own buckets, newest first: `{ bucket, delta, reas
 
 ### `POST /credits/grant`
 
-RevenueCat's webhook, not a client route. It's authenticated by an `Authorization` header that must equal `REVENUECAT_WEBHOOK_AUTH` exactly (compared in constant time), not by Clerk, and the rate limiter skips it.
+RevenueCat's webhook, not a client route. It's authenticated by an `Authorization` header that must equal `REVENUECAT_WEBHOOK_AUTH` exactly (compared in constant time), not by a user session, and the rate limiter skips it.
 
 - `NON_RENEWING_PURCHASE`, `INITIAL_PURCHASE`, `RENEWAL`: grants the product's credits, keyed on `transaction_id`, so retries and one purchase arriving as two event types grant once. The user is `app_user_id` (the app logs RevenueCat in with the Mongo user id), falling back to `original_app_user_id` and `aliases`. Subscription renewals top up to the rollover cap and never go past it.
 - `CANCELLATION` with `cancel_reason: "CUSTOMER_SUPPORT"` (a store refund): takes the credits back. The bucket can go negative if they were already spent.
