@@ -1,4 +1,4 @@
-// lib/credits.js
+// lib/credits.ts
 //
 // Credits ledger mechanics (design.md D-040): reserve → commit → refund, plus store purchases and
 // trip pools (ai-plan §8, Phase 14).
@@ -14,58 +14,112 @@
 //  - Every write that depends on a balance first bumps a lock document (CreditAccount) for the user
 //    or trip, so concurrent transactions conflict instead of both spending the same credits.
 
-import mongoose from "mongoose";
+import mongoose, { type ClientSession, type Types } from "mongoose";
 
-import CreditAccount from "../models/creditAccount.model.js";
-import CreditLedger from "../models/creditLedger.model.js";
-import { productFor } from "../config/products.js";
-import { FREE_MONTHLY_CREDITS } from "./ai/config.js";
+import { productFor } from "../config/products.ts";
+import type { CreditBalance } from "../contract/credits.ts";
+import CreditAccount from "../models/creditAccount.model.ts";
+import CreditLedger, { type CreditBucket, type CreditReason } from "../models/creditLedger.model.ts";
+import { FREE_MONTHLY_CREDITS } from "./ai/config.ts";
+import { HttpError } from "./http.ts";
 
-export class InsufficientCreditsError extends Error {
-  constructor(needed, available) {
-    super(`This needs ${needed} credits and you have ${available}.`);
+/** A user, trip or job id: an ObjectId, or its 24-hex string. */
+export type IdLike = Types.ObjectId | string;
+
+/**
+ * 402: the user's own credits don't cover a job. Carries `statusCode`, `needed` and `available`
+ * for callers that answer it themselves; thrown on, it answers `{ code: "INSUFFICIENT_CREDITS",
+ * needed, available }`.
+ */
+export class InsufficientCreditsError extends HttpError {
+  readonly statusCode = 402;
+  readonly needed: number;
+  readonly available: number;
+
+  constructor(needed: number, available: number) {
+    super(402, `This needs ${needed} credits and you have ${available}.`, {
+      code: "INSUFFICIENT_CREDITS",
+      needed,
+      available,
+    });
     this.name = "InsufficientCreditsError";
-    this.statusCode = 402;
     this.needed = needed;
     this.available = available;
   }
 }
 
-export class CreditRequestError extends Error {
-  constructor(message, statusCode = 400) {
-    super(message);
+/** A credit operation the client asked for that can't be done (`statusCode` 400, 402 or 422). */
+export class CreditRequestError extends HttpError {
+  readonly statusCode: number;
+
+  constructor(message: string, statusCode = 400) {
+    super(statusCode, message);
+    this.name = "CreditRequestError";
     this.statusCode = statusCode;
   }
 }
 
-const monthOf = (date) => `${date.getUTCFullYear()}-${String(date.getUTCMonth() + 1).padStart(2, "0")}`;
+/** One ledger row as written: what the inserts below create. */
+interface LedgerEntryInput {
+  user: IdLike;
+  bucket: CreditBucket;
+  delta: number;
+  reason: CreditReason;
+  idempotencyKey: string;
+  job?: IdLike | null;
+  trip?: IdLike | null;
+  transactionId?: string;
+  productId?: string | null;
+  note?: string;
+}
 
-export const nextResetAt = (now = new Date()) =>
+const monthOf = (date: Date): string => `${date.getUTCFullYear()}-${String(date.getUTCMonth() + 1).padStart(2, "0")}`;
+
+export const nextResetAt = (now: Date = new Date()): Date =>
   new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() + 1, 1));
 
-const isDuplicateKey = (error) =>
-  error?.code === 11000 || error?.writeErrors?.some?.((e) => e.code === 11000);
+/** A unique-index violation, from a single insert or from one of a bulk insert's writes. */
+function isDuplicateKey(error: unknown): boolean {
+  if (typeof error !== "object" || error === null) return false;
+  if ("code" in error && error.code === 11000) return true;
+  if (!("writeErrors" in error) || !Array.isArray(error.writeErrors)) return false;
+  return error.writeErrors.some(
+    (e: unknown) => typeof e === "object" && e !== null && "code" in e && e.code === 11000,
+  );
+}
 
-const oid = (id) => new mongoose.Types.ObjectId(String(id));
+const oid = (id: IdLike): Types.ObjectId => new mongoose.Types.ObjectId(String(id));
 
-/** Serializes balance-dependent writes for one user or one trip (see creditAccount.model.js). */
-const lock = (id, session) =>
+/** Serializes balance-dependent writes for one user or one trip (see creditAccount.model.ts). */
+const lock = (id: IdLike, session: ClientSession) =>
   CreditAccount.updateOne({ _id: id }, { $inc: { version: 1 } }, { upsert: true, session });
 
-export async function bucketBalances(userId, session) {
-  const pipeline = CreditLedger.aggregate([
+interface SumRow {
+  _id: string | null;
+  total: number;
+}
+
+export interface BucketBalances {
+  free: number;
+  sub: number;
+  paid: number;
+}
+
+/** The user's own buckets, unclamped (a revoked purchase can leave one negative). */
+export async function bucketBalances(userId: IdLike, session?: ClientSession | null): Promise<BucketBalances> {
+  const pipeline = CreditLedger.aggregate<SumRow>([
     // Pool rows name the user who funded or spent them, but belong to the trip.
     { $match: { user: oid(userId), bucket: { $ne: "pool" } } },
     { $group: { _id: "$bucket", total: { $sum: "$delta" } } },
   ]);
   if (session) pipeline.session(session);
   const rows = await pipeline;
-  const of = (bucket) => rows.find((r) => r._id === bucket)?.total ?? 0;
+  const of = (bucket: CreditBucket) => rows.find((r) => r._id === bucket)?.total ?? 0;
   return { free: of("free"), sub: of("sub"), paid: of("paid") };
 }
 
-export async function poolBalance(tripId, session) {
-  const pipeline = CreditLedger.aggregate([
+export async function poolBalance(tripId: IdLike, session?: ClientSession | null): Promise<number> {
+  const pipeline = CreditLedger.aggregate<SumRow>([
     { $match: { trip: oid(tripId), bucket: "pool" } },
     { $group: { _id: null, total: { $sum: "$delta" } } },
   ]);
@@ -75,7 +129,7 @@ export async function poolBalance(tripId, session) {
 }
 
 /** Writes this month's free grant (and expires last month's unused free credits) once per user per month. */
-export async function ensureMonthlyGrant(userId, now = new Date()) {
+export async function ensureMonthlyGrant(userId: IdLike, now: Date = new Date()): Promise<void> {
   const month = monthOf(now);
   const grantKey = `grant:${userId}:${month}`;
   if (await CreditLedger.exists({ idempotencyKey: grantKey })) return;
@@ -87,7 +141,7 @@ export async function ensureMonthlyGrant(userId, now = new Date()) {
       if (await CreditLedger.exists({ idempotencyKey: grantKey }).session(session)) return;
 
       const { free } = await bucketBalances(userId, session);
-      const entries = [];
+      const entries: LedgerEntryInput[] = [];
       if (free > 0) {
         entries.push({
           user: userId,
@@ -116,38 +170,54 @@ export async function ensureMonthlyGrant(userId, now = new Date()) {
   }
 }
 
+export interface Reservation {
+  /** `pool`: the trip's pool paid the whole cost; the per-bucket amounts are then 0. */
+  fundedBy: "pool" | "user";
+  fromFree: number;
+  fromSub: number;
+  fromPaid: number;
+}
+
 /**
  * Places a hold for a job. Must run inside the caller's transaction.
  *
  * With `poolTripId` (the requester can spend the trip's pool), the pool pays when it covers the
  * whole cost; a pool is never mixed with personal credits for one job, so a refund is simple and
- * the group always knows which jobs it paid for. Returns `{ fundedBy, fromFree, fromSub, fromPaid }`.
+ * the group always knows which jobs it paid for. Throws InsufficientCreditsError (402).
  */
-export async function reserveCredits({ userId, jobId, amount, session, poolTripId = null }) {
+export async function reserveCredits({
+  userId,
+  jobId,
+  amount,
+  session,
+  poolTripId = null,
+}: {
+  userId: IdLike;
+  jobId: IdLike;
+  amount: number;
+  session: ClientSession;
+  poolTripId?: IdLike | null;
+}): Promise<Reservation> {
   if (poolTripId) {
     await lock(poolTripId, session);
     if ((await poolBalance(poolTripId, session)) >= amount) {
-      await CreditLedger.create(
-        [
-          {
-            user: userId,
-            trip: poolTripId,
-            bucket: "pool",
-            delta: -amount,
-            reason: "hold",
-            job: jobId,
-            idempotencyKey: `hold:${jobId}:pool`,
-          },
-        ],
-        { session }
-      );
+      const hold: LedgerEntryInput = {
+        user: userId,
+        trip: poolTripId,
+        bucket: "pool",
+        delta: -amount,
+        reason: "hold",
+        job: jobId,
+        idempotencyKey: `hold:${jobId}:pool`,
+      };
+      await CreditLedger.create([hold], { session });
       return { fundedBy: "pool", fromFree: 0, fromSub: 0, fromPaid: 0 };
     }
   }
 
   await lock(userId, session);
   const balances = await bucketBalances(userId, session);
-  const available = {
+  const available: BucketBalances = {
     free: Math.max(0, balances.free),
     sub: Math.max(0, balances.sub),
     paid: Math.max(0, balances.paid),
@@ -156,19 +226,19 @@ export async function reserveCredits({ userId, jobId, amount, session, poolTripI
   if (total < amount) throw new InsufficientCreditsError(amount, total);
 
   let remaining = amount;
-  const taken = {};
+  const taken: BucketBalances = { free: 0, sub: 0, paid: 0 };
   // Soonest to expire first: this month's free credits, then capped subscription credits, then packs.
-  for (const bucket of ["free", "sub", "paid"]) {
+  for (const bucket of ["free", "sub", "paid"] as const) {
     taken[bucket] = Math.min(available[bucket], remaining);
     remaining -= taken[bucket];
   }
 
-  const entries = Object.entries(taken)
-    .filter(([, delta]) => delta > 0)
-    .map(([bucket, delta]) => ({
+  const entries: LedgerEntryInput[] = (["free", "sub", "paid"] as const)
+    .filter((bucket) => taken[bucket] > 0)
+    .map((bucket) => ({
       user: userId,
       bucket,
-      delta: -delta,
+      delta: -taken[bucket],
       reason: "hold",
       job: jobId,
       idempotencyKey: `hold:${jobId}:${bucket}`,
@@ -177,13 +247,16 @@ export async function reserveCredits({ userId, jobId, amount, session, poolTripI
   return { fundedBy: "user", fromFree: taken.free, fromSub: taken.sub, fromPaid: taken.paid };
 }
 
-/** Returns a job's held credits to the buckets (or pool) they came from. Safe to call more than once. */
-export async function refundJob(jobId) {
+/**
+ * Returns a job's held credits to the buckets (or pool) they came from. Safe to call more than
+ * once. Returns how many credits this call refunded.
+ */
+export async function refundJob(jobId: IdLike): Promise<number> {
   const holds = await CreditLedger.find({ job: jobId, reason: "hold" }).lean();
   let refunded = 0;
   for (const hold of holds) {
     try {
-      await CreditLedger.create({
+      const refund: LedgerEntryInput = {
         user: hold.user,
         bucket: hold.bucket,
         trip: hold.trip,
@@ -191,7 +264,8 @@ export async function refundJob(jobId) {
         reason: "refund",
         job: jobId,
         idempotencyKey: `refund:${jobId}:${hold.bucket}`,
-      });
+      };
+      await CreditLedger.create(refund);
       refunded += -hold.delta;
     } catch (error) {
       if (!isDuplicateKey(error)) throw error;
@@ -200,10 +274,17 @@ export async function refundJob(jobId) {
   return refunded;
 }
 
-export async function getBalance(userId) {
+/** The contract's CreditBalance before serialization. */
+export type UserCreditBalance = Omit<CreditBalance, "freeResetsAt"> & { freeResetsAt: Date };
+
+/**
+ * The user's own credits, clamped at zero per bucket, after writing this month's free grant if
+ * needed. `freeResetsAt` is a Date here and an ISO string on the wire.
+ */
+export async function getBalance(userId: IdLike): Promise<UserCreditBalance> {
   await ensureMonthlyGrant(userId);
   const { free, sub, paid } = await bucketBalances(userId);
-  const clamp = (n) => Math.max(0, n);
+  const clamp = (n: number) => Math.max(0, n);
   return {
     free: clamp(free),
     subscription: clamp(sub),
@@ -219,9 +300,20 @@ export async function getBalance(userId) {
 /**
  * Grants what a store transaction bought (design.md D-041). Keyed on the store's transaction id,
  * so RevenueCat retrying a webhook, or sending the same purchase as two event types, grants once.
- * Returns `{ granted, duplicate }`.
+ * Throws CreditRequestError (422) for a product that isn't in config/products.ts.
  */
-export async function grantPurchase({ userId, productId, transactionId, environment }) {
+export async function grantPurchase({
+  userId,
+  productId,
+  transactionId,
+  environment,
+}: {
+  userId: IdLike;
+  productId: string;
+  transactionId: string;
+  /** RevenueCat's `environment`; `SANDBOX` is noted on the entry. */
+  environment?: string | null;
+}): Promise<{ granted: number; duplicate: boolean }> {
   const product = productFor(productId);
   if (!product) throw new CreditRequestError(`Unknown product ${productId}`, 422);
 
@@ -235,7 +327,6 @@ export async function grantPurchase({ userId, productId, transactionId, environm
       await lock(userId, session);
       if (await CreditLedger.exists({ idempotencyKey }).session(session)) return;
 
-      const bucket = product.kind === "subscription" ? "sub" : "paid";
       granted = product.credits;
       if (product.kind === "subscription") {
         // Top up to the rollover cap, never past it. A renewal that finds the bucket full still
@@ -244,21 +335,17 @@ export async function grantPurchase({ userId, productId, transactionId, environm
         granted = Math.max(0, Math.min(product.credits, product.rolloverCap - Math.max(0, sub)));
       }
 
-      await CreditLedger.create(
-        [
-          {
-            user: userId,
-            bucket,
-            delta: granted,
-            reason: "purchase",
-            transactionId,
-            productId,
-            idempotencyKey,
-            note: `${productId}${environment === "SANDBOX" ? " (sandbox)" : ""}`,
-          },
-        ],
-        { session }
-      );
+      const entry: LedgerEntryInput = {
+        user: userId,
+        bucket: product.kind === "subscription" ? "sub" : "paid",
+        delta: granted,
+        reason: "purchase",
+        transactionId,
+        productId,
+        idempotencyKey,
+        note: `${productId}${environment === "SANDBOX" ? " (sandbox)" : ""}`,
+      };
+      await CreditLedger.create([entry], { session });
     });
   } catch (error) {
     if (isDuplicateKey(error)) return { granted: 0, duplicate: true };
@@ -274,11 +361,11 @@ export async function grantPurchase({ userId, productId, transactionId, environm
  * and the next purchase into it makes up the difference first. Free monthly credits stay usable:
  * each bucket is spent only down to zero (reserveCredits).
  */
-export async function revokePurchase(transactionId) {
+export async function revokePurchase(transactionId: string): Promise<{ revoked: number }> {
   const purchase = await CreditLedger.findOne({ idempotencyKey: `purchase:${transactionId}` }).lean();
   if (!purchase || purchase.delta <= 0) return { revoked: 0 };
   try {
-    await CreditLedger.create({
+    const revoke: LedgerEntryInput = {
       user: purchase.user,
       bucket: purchase.bucket,
       delta: -purchase.delta,
@@ -287,7 +374,8 @@ export async function revokePurchase(transactionId) {
       productId: purchase.productId,
       idempotencyKey: `revoke:${transactionId}`,
       note: "Refunded by the store",
-    });
+    };
+    await CreditLedger.create(revoke);
     return { revoked: purchase.delta };
   } catch (error) {
     if (isDuplicateKey(error)) return { revoked: 0 };
@@ -297,18 +385,36 @@ export async function revokePurchase(transactionId) {
 
 /* Trip pools ------------------------------------------------------------------------------------- */
 
+export interface PoolTransfer {
+  userId: IdLike;
+  tripId: IdLike;
+  /** Whole credits, > 0 (checked by the caller). */
+  amount: number;
+  /** Makes a retried request move the credits once. */
+  requestId: string;
+}
+
+/**
+ * The idempotency-key prefix for one pool transfer. `requestId` comes from the client, so it is
+ * scoped to the trip and the member moving credits: the same id used on another trip (or by
+ * another member) is a different transfer, not a replay to skip.
+ */
+const poolKeyOf = ({ userId, tripId, requestId }: Omit<PoolTransfer, "amount">): string =>
+  `pool:${tripId}:${userId}:${requestId}`;
+
 /**
  * Moves purchased credits (subscription first, then packs) from the owner into a trip's pool.
  * Free monthly credits can't be pooled: they'd outlive their month inside the pool.
- * `requestId` makes a retried request move the credits once.
+ * Throws CreditRequestError (402) when the owner hasn't enough. Returns the pool's new balance.
  */
-export async function allocateToPool({ userId, tripId, amount, requestId }) {
+export async function allocateToPool({ userId, tripId, amount, requestId }: PoolTransfer): Promise<number> {
+  const poolKey = poolKeyOf({ userId, tripId, requestId });
   const session = await mongoose.startSession();
   try {
     await session.withTransaction(async () => {
       await lock(userId, session);
       await lock(tripId, session);
-      if (await CreditLedger.exists({ idempotencyKey: `pool:${requestId}:in` }).session(session)) return;
+      if (await CreditLedger.exists({ idempotencyKey: `${poolKey}:in` }).session(session)) return;
 
       const { sub, paid } = await bucketBalances(userId, session);
       const fromSub = Math.min(Math.max(0, sub), amount);
@@ -316,14 +422,14 @@ export async function allocateToPool({ userId, tripId, amount, requestId }) {
       if (fromSub + fromPaid < amount) {
         throw new CreditRequestError(
           `You have ${Math.max(0, sub) + Math.max(0, paid)} purchased credits to share. Free monthly credits can't go into a pool.`,
-          402
+          402,
         );
       }
 
-      const entries = [];
-      if (fromSub > 0) entries.push({ user: userId, trip: tripId, bucket: "sub", delta: -fromSub, reason: "pool_allocate", idempotencyKey: `pool:${requestId}:sub` });
-      if (fromPaid > 0) entries.push({ user: userId, trip: tripId, bucket: "paid", delta: -fromPaid, reason: "pool_allocate", idempotencyKey: `pool:${requestId}:paid` });
-      entries.push({ user: userId, trip: tripId, bucket: "pool", delta: amount, reason: "pool_allocate", idempotencyKey: `pool:${requestId}:in` });
+      const entries: LedgerEntryInput[] = [];
+      if (fromSub > 0) entries.push({ user: userId, trip: tripId, bucket: "sub", delta: -fromSub, reason: "pool_allocate", idempotencyKey: `${poolKey}:sub` });
+      if (fromPaid > 0) entries.push({ user: userId, trip: tripId, bucket: "paid", delta: -fromPaid, reason: "pool_allocate", idempotencyKey: `${poolKey}:paid` });
+      entries.push({ user: userId, trip: tripId, bucket: "pool", delta: amount, reason: "pool_allocate", idempotencyKey: `${poolKey}:in` });
       await CreditLedger.insertMany(entries, { session, ordered: true });
     });
   } catch (error) {
@@ -334,22 +440,24 @@ export async function allocateToPool({ userId, tripId, amount, requestId }) {
   return poolBalance(tripId);
 }
 
-/** Moves unspent pool credits back to the owner, as pack credits (they never expire). */
-export async function withdrawFromPool({ userId, tripId, amount, requestId }) {
+/**
+ * Moves unspent pool credits back to the owner, as pack credits (they never expire). Throws
+ * CreditRequestError (400) when the pool has less than `amount`. Returns the pool's new balance.
+ */
+export async function withdrawFromPool({ userId, tripId, amount, requestId }: PoolTransfer): Promise<number> {
+  const poolKey = poolKeyOf({ userId, tripId, requestId });
   const session = await mongoose.startSession();
   try {
     await session.withTransaction(async () => {
       await lock(tripId, session);
-      if (await CreditLedger.exists({ idempotencyKey: `pool:${requestId}:out` }).session(session)) return;
+      if (await CreditLedger.exists({ idempotencyKey: `${poolKey}:out` }).session(session)) return;
       const balance = await poolBalance(tripId, session);
       if (balance < amount) throw new CreditRequestError(`The pool has ${balance} credits.`, 400);
-      await CreditLedger.insertMany(
-        [
-          { user: userId, trip: tripId, bucket: "pool", delta: -amount, reason: "pool_withdraw", idempotencyKey: `pool:${requestId}:out` },
-          { user: userId, trip: tripId, bucket: "paid", delta: amount, reason: "pool_withdraw", idempotencyKey: `pool:${requestId}:back` },
-        ],
-        { session, ordered: true }
-      );
+      const entries: LedgerEntryInput[] = [
+        { user: userId, trip: tripId, bucket: "pool", delta: -amount, reason: "pool_withdraw", idempotencyKey: `${poolKey}:out` },
+        { user: userId, trip: tripId, bucket: "paid", delta: amount, reason: "pool_withdraw", idempotencyKey: `${poolKey}:back` },
+      ];
+      await CreditLedger.insertMany(entries, { session, ordered: true });
     });
   } catch (error) {
     if (!isDuplicateKey(error)) throw error;
@@ -359,15 +467,25 @@ export async function withdrawFromPool({ userId, tripId, amount, requestId }) {
   return poolBalance(tripId);
 }
 
-/** The pool's balance and its latest movements, for the trip settings card. */
-export async function poolSummary(tripId) {
+/** A pool movement with the member who made it. */
+export interface PoolEntryUser {
+  _id: Types.ObjectId;
+  name?: string | null;
+  imageUrl?: string | null;
+}
+
+/**
+ * The pool's balance and its latest 30 movements (newest first), for the trip settings card.
+ * `entries[].user` is populated with name and image, or null for a user that no longer exists.
+ */
+export async function poolSummary(tripId: IdLike) {
   const [balance, entries] = await Promise.all([
     poolBalance(tripId),
     CreditLedger.find({ trip: tripId, bucket: "pool" })
       .sort({ createdAt: -1 })
       .limit(30)
       .select("user delta reason job createdAt")
-      .populate("user", "name imageUrl")
+      .populate<{ user: PoolEntryUser | null }>("user", "name imageUrl")
       .lean(),
   ]);
   return { balance, entries };

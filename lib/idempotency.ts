@@ -1,4 +1,4 @@
-// lib/idempotency.js
+// lib/idempotency.ts
 //
 // Idempotent creates (ai-plan §5.3, design.md D-021).
 //
@@ -12,24 +12,34 @@
 // enforces this: the lookup below is the common path, and the duplicate-key catch covers two
 // replays arriving at once.
 
+import mongoose, { type HydratedDocument, type Model } from "mongoose";
+
+export interface IdempotentResult<Doc> {
+  document: Doc;
+  /** false: this was a replay, and `document` is the one created the first time. */
+  created: boolean;
+}
+
 /**
- * @param Model      the mongoose model to create in
+ * @param model      the mongoose model to create in
  * @param scope      the fields that make `clientRef` unique, usually `{ trip }` or `{ tripId }`
  * @param clientRef  the client's idempotency key; without one this is a plain create
  * @param data       the document to create
- * @returns `{ document, created }` — `created: false` means this was a replay
  */
-export async function createIdempotent(Model, { scope, clientRef, data }) {
-  if (!clientRef) return { document: await Model.create(data), created: true };
+export async function createIdempotent<Raw, Doc = HydratedDocument<Raw>>(
+  model: Model<Raw, object, object, object, Doc>,
+  { scope, clientRef, data }: { scope: Record<string, unknown>; clientRef: string | undefined; data: Record<string, unknown> },
+): Promise<IdempotentResult<Doc>> {
+  if (!clientRef) return { document: await model.create(data), created: true };
 
-  const existing = await Model.findOne({ ...scope, clientRef });
+  const existing = await model.findOne({ ...scope, clientRef });
   if (existing) return { document: existing, created: false };
 
   try {
-    return { document: await Model.create({ ...data, clientRef }), created: true };
+    return { document: await model.create({ ...data, clientRef }), created: true };
   } catch (error) {
-    if (error?.code === 11000) {
-      const raced = await Model.findOne({ ...scope, clientRef });
+    if (error instanceof mongoose.mongo.MongoServerError && error.code === 11000) {
+      const raced = await model.findOne({ ...scope, clientRef });
       if (raced) return { document: raced, created: false };
     }
     throw error;
@@ -37,7 +47,8 @@ export async function createIdempotent(Model, { scope, clientRef, data }) {
 }
 
 /** A client-supplied idempotency key, or undefined. Long or non-string values are ignored. */
-export function readClientRef(input) {
-  const value = input?.clientRef;
+export function readClientRef(input: unknown): string | undefined {
+  if (typeof input !== "object" || input === null || !("clientRef" in input)) return undefined;
+  const value = input.clientRef;
   return typeof value === "string" && value.trim() && value.length <= 200 ? value.trim() : undefined;
 }

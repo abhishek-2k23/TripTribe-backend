@@ -1,19 +1,23 @@
-// lib/home.js
+// lib/home.ts
 //
 // The Home dashboard in one response (ai-plan §4): greeting, the next trip with its weather, money
 // across trips, recent activity in the user's trips, featured templates and a suggestion. Six
 // round-trips would be a slow empty screen and six hits on the rate limit; this is one, cached for
 // a minute per user by the controller.
 
-import Itinerary from "../models/Itinerary.model.js";
-import Expense from "../models/expense.model.js";
-import Message from "../models/message.model.js";
-import PlanTemplate from "../models/planTemplate.model.js";
-import Trip from "../models/trip.model.js";
-import { balancesFor, namesOf } from "./balances.js";
-import { getBalance } from "./credits.js";
-import { dayId, tripDayIds } from "./itinerary.js";
-import { geocode, getDailyWeather } from "./weather.js";
+import type { Types } from "mongoose";
+
+import type { WeatherDay } from "../contract/weather.ts";
+import Itinerary from "../models/Itinerary.model.ts";
+import Expense from "../models/expense.model.ts";
+import Message from "../models/message.model.ts";
+import PlanTemplate from "../models/planTemplate.model.ts";
+import Trip, { type TripFields } from "../models/trip.model.ts";
+import type { UserDocument } from "../models/user.model.ts";
+import { balancesFor, namesOf } from "./balances.ts";
+import { getBalance } from "./credits.ts";
+import { dayId, tripDayIds } from "./itinerary.ts";
+import { geocode, getDailyWeather } from "./weather.ts";
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 const WEATHER_DAYS = 5;
@@ -21,8 +25,21 @@ const RECENT_LIMIT = 5;
 
 const TEMPLATE_FIELDS = "slug title summary destination.name destination.region days nights theme heroImage budgetBand estCostPerPerson bestMonths tags featured";
 
+/** A populated person in the activity feed. */
+interface Person {
+  _id: Types.ObjectId;
+  name?: string | null;
+  imageUrl?: string | null;
+}
+
+/** A trip as buildHome loads it: lean, members populated. */
+type HomeTrip = Pick<TripFields, "name" | "location" | "image" | "theme" | "place" | "startDate" | "endDate" | "budget"> & {
+  _id: Types.ObjectId;
+  members: { user: Person | null; role?: TripFields["members"][number]["role"] | null; joinedAt?: Date | null }[];
+};
+
 /** A trip as the dashboard shows it. */
-function compactTrip(trip, today) {
+function compactTrip(trip: HomeTrip, today: string) {
   const start = dayId(trip.startDate);
   const end = dayId(trip.endDate);
   return {
@@ -36,7 +53,7 @@ function compactTrip(trip, today) {
     endDate: trip.endDate,
     memberCount: trip.members.length,
     currency: trip.budget?.currency ?? "INR",
-    status: start <= today ? "ongoing" : "upcoming",
+    status: start <= today ? ("ongoing" as const) : ("upcoming" as const),
     daysUntil: Math.max(0, Math.round((Date.parse(`${start}T00:00:00Z`) - Date.parse(`${today}T00:00:00Z`)) / DAY_MS)),
     totalDays: tripDayIds(start, end).length,
   };
@@ -46,11 +63,12 @@ function compactTrip(trip, today) {
  * Weather for the next few days of the trip — from today if it's under way. Uses the trip's
  * resolved place, or the strict geocoder (D-061); never spends a Places call on a dashboard load.
  */
-async function tripWeather(trip, today) {
+async function tripWeather(trip: HomeTrip, today: string): Promise<{ location: string; days: WeatherDay[] } | null> {
   try {
-    const location =
-      trip.place && Number.isFinite(trip.place.lat)
-        ? { name: trip.place.name, lat: trip.place.lat, lng: trip.place.lng }
+    const place = trip.place;
+    const location: { name?: string | null; lat: number; lng: number } | null =
+      place && typeof place.lat === "number" && Number.isFinite(place.lat) && typeof place.lng === "number"
+        ? { name: place.name, lat: place.lat, lng: place.lng }
         : await geocode(trip.location);
     if (!location) return null;
 
@@ -58,19 +76,19 @@ async function tripWeather(trip, today) {
     const dayIds = tripDayIds(from, trip.endDate).slice(0, WEATHER_DAYS);
     if (!dayIds.length) return null;
 
-    const { days } = await getDailyWeather({ lat: location.lat, lng: location.lng, dayIds });
+    const { days }: { days: WeatherDay[] } = await getDailyWeather({ lat: location.lat, lng: location.lng, dayIds });
     const usable = days.filter((day) => day.source !== "unavailable");
     return usable.length ? { location: location.name ?? trip.location, days: usable } : null;
   } catch (error) {
-    console.warn(`[home] weather unavailable for trip ${trip._id}:`, error.message);
+    console.warn(`[home] weather unavailable for trip ${trip._id}:`, error instanceof Error ? error.message : error);
     return null;
   }
 }
 
 /** Planned days and activity counts for one trip. */
-async function planProgress(trip) {
+async function planProgress(trip: HomeTrip) {
   const days = await Itinerary.find({ trip: trip._id }).select("date sections.activities.isDone").lean();
-  const dayIds = new Set();
+  const dayIds = new Set<string>();
   let activities = 0;
   let done = 0;
   for (const day of days) {
@@ -82,15 +100,30 @@ async function planProgress(trip) {
   return { plannedDays: dayIds.size, activityCount: activities, doneCount: done };
 }
 
+interface ActivityRow {
+  trip: Types.ObjectId;
+  title: string;
+  source?: string | null;
+  createdAt?: Date | null;
+}
+
+interface FeedItem {
+  kind: "expense" | "message" | "activity" | "member";
+  actor: Person | null;
+  text: string;
+  tripId: Types.ObjectId;
+  at: Date | null | undefined;
+}
+
 /**
  * The newest things that happened in the user's trips: expenses, new activities, messages and
  * people joining. Activities carry no author in the schema, so they're reported without one.
  */
-async function recentActivity(trips, userId) {
+async function recentActivity(trips: readonly HomeTrip[], userId: Types.ObjectId) {
   const tripIds = trips.map((trip) => trip._id);
   const nameOf = new Map(trips.map((trip) => [String(trip._id), trip.name]));
   const me = String(userId);
-  const actor = (user) =>
+  const actor = (user: Person | null | undefined): Person | null =>
     user?._id ? { _id: user._id, name: String(user._id) === me ? "You" : user.name, imageUrl: user.imageUrl } : null;
 
   const [expenses, messages, activities] = await Promise.all([
@@ -98,15 +131,15 @@ async function recentActivity(trips, userId) {
       .sort({ createdAt: -1 })
       .limit(RECENT_LIMIT)
       .select("trip title paidBy createdAt")
-      .populate("paidBy", "name imageUrl")
+      .populate<{ paidBy: Person | null }>("paidBy", "name imageUrl")
       .lean(),
     Message.find({ trip: { $in: tripIds } })
       .sort({ createdAt: -1 })
       .limit(RECENT_LIMIT)
       .select("trip text sender createdAt")
-      .populate("sender", "name imageUrl")
+      .populate<{ sender: Person | null }>("sender", "name imageUrl")
       .lean(),
-    Itinerary.aggregate([
+    Itinerary.aggregate<ActivityRow>([
       { $match: { trip: { $in: tripIds } } },
       { $unwind: "$sections" },
       { $unwind: "$sections.activities" },
@@ -127,34 +160,34 @@ async function recentActivity(trips, userId) {
     .flatMap((trip) =>
       trip.members
         .filter((member) => member.role !== "owner" && member.joinedAt)
-        .map((member) => ({ trip: trip._id, user: member.user, at: member.joinedAt }))
+        .map((member) => ({ trip: trip._id, user: member.user, at: member.joinedAt ?? null })),
     )
-    .sort((a, b) => b.at - a.at)
+    .sort((a, b) => (b.at?.getTime() ?? 0) - (a.at?.getTime() ?? 0))
     .slice(0, RECENT_LIMIT);
 
-  const items = [
-    ...expenses.map((e) => ({
+  const items: FeedItem[] = [
+    ...expenses.map((e): FeedItem => ({
       kind: "expense",
       actor: actor(e.paidBy),
       text: `paid for ${e.title}`,
       tripId: e.trip,
       at: e.createdAt,
     })),
-    ...messages.map((m) => ({
+    ...messages.map((m): FeedItem => ({
       kind: "message",
       actor: actor(m.sender),
       text: m.text.length > 80 ? `${m.text.slice(0, 77)}…` : m.text,
       tripId: m.trip,
       at: m.createdAt,
     })),
-    ...activities.map((a) => ({
+    ...activities.map((a): FeedItem => ({
       kind: "activity",
       actor: null,
       text: `${a.title} was added${a.source === "ai" ? " from an AI plan" : ""}`,
       tripId: a.trip,
       at: a.createdAt,
     })),
-    ...joins.map((j) => ({
+    ...joins.map((j): FeedItem => ({
       kind: "member",
       actor: actor(j.user),
       text: "joined the trip",
@@ -164,37 +197,44 @@ async function recentActivity(trips, userId) {
   ];
 
   return items
-    .filter((item) => item.at)
-    .sort((a, b) => new Date(b.at) - new Date(a.at))
+    .flatMap((item) => (item.at ? [{ ...item, at: item.at }] : []))
+    .sort((a, b) => b.at.getTime() - a.at.getTime())
     .slice(0, RECENT_LIMIT)
     .map((item) => ({ ...item, tripName: nameOf.get(String(item.tripId)) ?? null }));
 }
 
+interface SuggestionTemplate {
+  slug: string;
+  days: number;
+  destination: { name: string };
+  bestMonths?: number[] | null;
+}
+
 /** A template that's in season, or a nudge to plan with AI when none is. */
-function suggestionFrom(templates, month) {
+function suggestionFrom(templates: readonly SuggestionTemplate[], month: number) {
   const inSeason = templates.find((t) => t.bestMonths?.includes(month));
   if (inSeason) {
     return {
-      kind: "seasonal",
+      kind: "seasonal" as const,
       text: `${inSeason.destination.name} is at its best this month. ${inSeason.days} days, planned already.`,
       templateSlug: inSeason.slug,
     };
   }
-  return { kind: "plan", text: "Tell me your dates and I'll build the whole plan.", templateSlug: null };
+  return { kind: "plan" as const, text: "Tell me your dates and I'll build the whole plan.", templateSlug: null };
 }
 
-export async function buildHome(user) {
+export async function buildHome(user: UserDocument) {
   const today = dayId(new Date());
   const month = new Date().getUTCMonth() + 1;
 
-  const trips = await Trip.find({ "members.user": user._id })
+  const trips: HomeTrip[] = await Trip.find({ "members.user": user._id })
     .select("name location image theme place startDate endDate members budget.currency")
-    .populate("members.user", "name imageUrl")
+    .populate<{ members: HomeTrip["members"] }>("members.user", "name imageUrl")
     .lean();
 
   const current = trips
     .filter((trip) => dayId(trip.endDate) >= today)
-    .sort((a, b) => new Date(a.startDate) - new Date(b.startDate));
+    .sort((a, b) => a.startDate.getTime() - b.startDate.getTime());
 
   const [next, ...others] = current;
   const [nextWeather, nextProgress, balances, recent, credits, templates] = await Promise.all([
@@ -213,7 +253,7 @@ export async function buildHome(user) {
   // Headline money in the currency with the most at stake; any others are listed beside it.
   const [headline, ...otherCurrencies] = balances.totals;
   const allDebts = [...balances.byTrip.values()].flatMap((entry) =>
-    entry.currency === headline?.currency ? entry.debts : []
+    entry.currency === headline?.currency ? entry.debts : [],
   );
 
   // Featured and in season first, so the carousel opens on something worth doing now.
@@ -223,7 +263,7 @@ export async function buildHome(user) {
 
   return {
     user: { _id: user._id, name: user.name, imageUrl: user.imageUrl, creditBalance: credits.total },
-    nextTrip: next ? { ...compactTrip(next, today), ...nextProgress, weather: nextWeather } : null,
+    nextTrip: next && nextProgress ? { ...compactTrip(next, today), ...nextProgress, weather: nextWeather } : null,
     activeTrips: others.slice(0, 3).map((trip) => compactTrip(trip, today)),
     tripCount: trips.length,
     balances: {
@@ -239,3 +279,6 @@ export async function buildHome(user) {
     suggestion: suggestionFrom(featured, month),
   };
 }
+
+/** What buildHome returns, before serialization; the controller caches it. */
+export type HomeData = Awaited<ReturnType<typeof buildHome>>;

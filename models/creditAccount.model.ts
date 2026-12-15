@@ -1,4 +1,6 @@
-import mongoose from "mongoose";
+// models/creditAccount.model.ts
+
+import mongoose, { type HydratedDocument, type InferSchemaType } from "mongoose";
 
 /**
  * One document per user — and one per trip with a credit pool — bumped inside every credit
@@ -10,10 +12,15 @@ import mongoose from "mongoose";
  */
 const creditAccountSchema = new mongoose.Schema(
   {
+    // The user's or the trip's id.
     _id: { type: mongoose.Schema.Types.ObjectId, ref: "User" },
     version: { type: Number, default: 0 },
   },
-  { timestamps: false, versionKey: false }
+  { timestamps: false, versionKey: false },
 );
 
-export default mongoose.model("CreditAccount", creditAccountSchema);
+export type CreditAccountFields = InferSchemaType<typeof creditAccountSchema>;
+export type CreditAccountDocument = HydratedDocument<CreditAccountFields>;
+
+const CreditAccount = mongoose.model("CreditAccount", creditAccountSchema);
+export default CreditAccount;

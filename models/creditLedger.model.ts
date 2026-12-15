@@ -1,4 +1,8 @@
-import mongoose from "mongoose";
+// models/creditLedger.model.ts
+
+import mongoose, { type HydratedDocument, type InferSchemaType } from "mongoose";
+
+import { CREDIT_BUCKETS, CREDIT_REASONS } from "../contract/credits.ts";
 
 /**
  * Append-only credits ledger (design.md D-040). A balance is the sum of `delta` per bucket.
@@ -6,7 +10,7 @@ import mongoose from "mongoose";
  *
  * Buckets:
  *  - `free`: the monthly grant; expires at the start of each month.
- *  - `sub`: credits from the monthly subscription; roll over up to a cap (config/products.js).
+ *  - `sub`: credits from the monthly subscription; roll over up to a cap (config/products.ts).
  *  - `paid`: credit packs; never expire.
  *  - `pool`: a trip's shared pool (ai-plan §8.3). Rows carry `trip`; `user` is who funded or
  *    spent it. A pool's balance is the sum over its trip, and never counts toward any user's own.
@@ -14,13 +18,9 @@ import mongoose from "mongoose";
 const creditLedgerSchema = new mongoose.Schema(
   {
     user: { type: mongoose.Schema.Types.ObjectId, ref: "User", required: true },
-    bucket: { type: String, enum: ["free", "sub", "paid", "pool"], required: true },
+    bucket: { type: String, enum: CREDIT_BUCKETS, required: true },
     delta: { type: Number, required: true },
-    reason: {
-      type: String,
-      enum: ["grant", "expire", "hold", "refund", "purchase", "revoke", "pool_allocate", "pool_withdraw", "adjustment"],
-      required: true,
-    },
+    reason: { type: String, enum: CREDIT_REASONS, required: true },
     job: { type: mongoose.Schema.Types.ObjectId, ref: "AiJob", default: null },
     // Pool rows, and the personal side of an allocation or withdrawal.
     trip: { type: mongoose.Schema.Types.ObjectId, ref: "Trip", default: undefined },
@@ -30,7 +30,7 @@ const creditLedgerSchema = new mongoose.Schema(
     idempotencyKey: { type: String, required: true, unique: true },
     note: { type: String },
   },
-  { timestamps: true }
+  { timestamps: true },
 );
 
 creditLedgerSchema.index({ user: 1, createdAt: -1 });
@@ -38,4 +38,10 @@ creditLedgerSchema.index({ job: 1, reason: 1 });
 creditLedgerSchema.index({ trip: 1, bucket: 1 }, { partialFilterExpression: { trip: { $type: "objectId" } } });
 creditLedgerSchema.index({ transactionId: 1 }, { partialFilterExpression: { transactionId: { $type: "string" } } });
 
-export default mongoose.model("CreditLedger", creditLedgerSchema);
+export type CreditLedgerFields = InferSchemaType<typeof creditLedgerSchema>;
+export type CreditLedgerDocument = HydratedDocument<CreditLedgerFields>;
+export type CreditBucket = CreditLedgerFields["bucket"];
+export type CreditReason = CreditLedgerFields["reason"];
+
+const CreditLedger = mongoose.model("CreditLedger", creditLedgerSchema);
+export default CreditLedger;
