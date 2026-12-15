@@ -1,13 +1,48 @@
-const schemaRef = (name) => ({ $ref: `#/components/schemas/${name}` });
+/** A JSON Schema / OpenAPI object; the spec is data, checked by scripts/validate-openapi.ts. */
+type Schema = Record<string, unknown>;
 
-const jsonResponse = (description, schema) => ({
+interface Parameter {
+  name: string;
+  in: "path" | "query" | "header";
+  required?: boolean;
+  description?: string;
+  example?: unknown;
+  schema: Schema;
+}
+
+interface Operation {
+  tags?: string[];
+  operationId: string;
+  summary?: string;
+  description?: string;
+  deprecated?: boolean;
+  security?: Schema[];
+  parameters?: Parameter[];
+  requestBody?: Schema;
+  responses: Record<string, Schema>;
+}
+
+export type HttpMethod = "get" | "post" | "put" | "patch" | "delete";
+
+export type PathItem = Partial<Record<HttpMethod, Operation>> & { parameters?: Parameter[] };
+
+export interface OpenApiDocument {
+  openapi: string;
+  info: Schema;
+  paths: Record<string, PathItem>;
+  [key: string]: unknown;
+}
+
+const schemaRef = (name: string): Schema => ({ $ref: `#/components/schemas/${name}` });
+
+const jsonResponse = (description: string, schema: Schema) => ({
   description,
   content: {
     "application/json": { schema },
   },
 });
 
-const jsonRequest = (schema, example) => ({
+const jsonRequest = (schema: Schema, example?: unknown) => ({
   required: true,
   content: {
     "application/json": {
@@ -17,7 +52,7 @@ const jsonRequest = (schema, example) => ({
   },
 });
 
-const successEnvelope = (dataSchema, extraProperties = {}) => ({
+const successEnvelope = (dataSchema: Schema, extraProperties: Record<string, Schema> = {}) => ({
   type: "object",
   required: ["success", "data"],
   properties: {
@@ -27,7 +62,7 @@ const successEnvelope = (dataSchema, extraProperties = {}) => ({
   },
 });
 
-const tripIdParameter = {
+const tripIdParameter: Parameter = {
   name: "tripId",
   in: "path",
   required: true,
@@ -35,14 +70,14 @@ const tripIdParameter = {
   schema: schemaRef("MongoId"),
 };
 
-const itineraryIdParameter = {
+const itineraryIdParameter: Parameter = {
   name: "itineraryId",
   in: "path",
   required: true,
   schema: schemaRef("MongoId"),
 };
 
-const activityIdParameter = {
+const activityIdParameter: Parameter = {
   name: "activityId",
   in: "path",
   required: true,
@@ -71,7 +106,7 @@ const roleErrors = {
   403: { $ref: "#/components/responses/Forbidden" },
 };
 
-const threadIdParameter = {
+const threadIdParameter: Parameter = {
   name: "threadId",
   in: "path",
   required: true,
@@ -79,7 +114,7 @@ const threadIdParameter = {
   schema: schemaRef("MongoId"),
 };
 
-const jobIdParameter = {
+const jobIdParameter: Parameter = {
   name: "jobId",
   in: "path",
   required: true,
@@ -87,7 +122,7 @@ const jobIdParameter = {
   schema: schemaRef("MongoId"),
 };
 
-const proposalIdParameter = {
+const proposalIdParameter: Parameter = {
   name: "proposalId",
   in: "path",
   required: true,
@@ -105,7 +140,7 @@ const quotaErrors = {
   503: jsonResponse("Google Maps isn't configured on this server (`code: PLACES_NOT_CONFIGURED`).", schemaRef("Error")),
 };
 
-const templateSlugParameter = {
+const templateSlugParameter: Parameter = {
   name: "slug",
   in: "path",
   required: true,
@@ -123,7 +158,7 @@ const aiUnavailable = jsonResponse(
   schemaRef("Error"),
 );
 
-const openApiDocument = {
+const openApiDocument: OpenApiDocument = {
   openapi: "3.1.0",
   info: {
     title: "Trip Planner API",
@@ -134,9 +169,11 @@ This is the canonical frontend-facing contract for the Express API.
 
 ### Authentication flow
 
-1. Sign the user in with Clerk and obtain the current session token.
-2. Send \`Authorization: Bearer <Clerk session token>\` on authenticated requests.
-3. Call \`POST /users/sync\` once after sign-in. Protected endpoints resolve the Clerk user to the local MongoDB user created by this call.
+1. Create an account with \`POST /auth/register\` or sign in with \`POST /auth/login\`. Both return a session token and the user.
+2. Send \`Authorization: Bearer <session token>\` on authenticated requests. Tokens last 30 days; a 401 means sign in again.
+3. \`POST /users/sync\` returns the signed-in user; clients call it after sign-in to load the profile.
+
+Email verification is not implemented yet: an account can be used as soon as it is created.
 
 ### Trip permissions
 
@@ -182,7 +219,8 @@ Trip documents are stored as authenticated Cloudinary assets and have **no perma
   },
   tags: [
     { name: "Health", description: "Public service-health endpoints." },
-    { name: "Users", description: "Clerk-to-database user synchronization and profile operations." },
+    { name: "Auth", description: "Email/password sign-up and sign-in." },
+    { name: "Users", description: "The signed-in user's profile, data export and account deletion." },
     { name: "Trips", description: "Trip creation, membership, roles, details, and budgets." },
     { name: "Itinerary", description: "Dated itinerary sections, activities, status, and comments." },
     { name: "Expenses", description: "Expenses, balances, debt settlement, and budget analytics." },
@@ -198,7 +236,7 @@ Trip documents are stored as authenticated Cloudinary assets and have **no perma
     { name: "Templates", description: "Pre-made itineraries to browse and clone into a new trip." },
     { name: "Home", description: "Cross-trip aggregates for the Home dashboard and the Wallet." },
   ],
-  security: [{ ClerkBearerAuth: [] }],
+  security: [{ BearerAuth: [] }],
   paths: {
     "/health": {
       get: {
@@ -224,15 +262,71 @@ Trip documents are stored as authenticated Cloudinary assets and have **no perma
         },
       },
     },
+    "/auth/register": {
+      post: {
+        tags: ["Auth"],
+        operationId: "register",
+        summary: "Create an account",
+        description:
+          "Creates the user and signs them in. The email is trimmed and lowercased; the password needs at least 8 characters. Public, rate limited per IP.",
+        security: [],
+        requestBody: jsonRequest(
+          {
+            type: "object",
+            required: ["name", "email", "password"],
+            properties: {
+              name: { type: "string", minLength: 1 },
+              email: { type: "string", format: "email" },
+              password: { type: "string", minLength: 8 },
+            },
+          },
+          { name: "Asha Rao", email: "asha@example.com", password: "correct horse battery" }
+        ),
+        responses: {
+          201: jsonResponse("Account created and signed in.", successEnvelope(schemaRef("AuthSession"))),
+          400: { $ref: "#/components/responses/BadRequest" },
+          409: jsonResponse("An account with this email already exists.", schemaRef("Error")),
+          429: { $ref: "#/components/responses/TooManyRequests" },
+          500: { $ref: "#/components/responses/ServerError" },
+        },
+      },
+    },
+    "/auth/login": {
+      post: {
+        tags: ["Auth"],
+        operationId: "login",
+        summary: "Sign in",
+        description:
+          "Returns a session token for the email and password. A wrong password and an unknown email get the same 401. Public, rate limited per IP.",
+        security: [],
+        requestBody: jsonRequest(
+          {
+            type: "object",
+            required: ["email", "password"],
+            properties: {
+              email: { type: "string", format: "email" },
+              password: { type: "string" },
+            },
+          },
+          { email: "asha@example.com", password: "correct horse battery" }
+        ),
+        responses: {
+          200: jsonResponse("Signed in.", successEnvelope(schemaRef("AuthSession"))),
+          400: { $ref: "#/components/responses/BadRequest" },
+          401: jsonResponse("Incorrect email or password.", schemaRef("Error")),
+          429: { $ref: "#/components/responses/TooManyRequests" },
+          500: { $ref: "#/components/responses/ServerError" },
+        },
+      },
+    },
     "/users/sync": {
       post: {
         tags: ["Users"],
         operationId: "syncUser",
-        summary: "Sync the signed-in Clerk user",
-        description: "Creates the local MongoDB user on first call and otherwise returns the existing record. Send the Clerk session token; there is no request body.",
+        summary: "Get the signed-in user",
+        description: "Returns the signed-in user. The user is created at sign-up; this exists so clients can load it after sign-in. No request body.",
         responses: {
-          200: jsonResponse("Existing user returned.", successEnvelope(schemaRef("User"))),
-          201: jsonResponse("Local user created.", successEnvelope(schemaRef("User"))),
+          200: jsonResponse("The signed-in user.", successEnvelope(schemaRef("User"))),
           ...standardErrors,
         },
       },
@@ -252,7 +346,7 @@ Trip documents are stored as authenticated Cloudinary assets and have **no perma
         operationId: "deleteMyAccount",
         summary: "Delete the current user's account",
         description:
-          "Anonymizes the local user (name becomes \"Deleted user\"; email, photo and Clerk id are erased), deletes their messages, activity comments, checklist ticks and uploaded files, deletes trips where they are the only member, transfers ownership of shared trips to the longest-standing editor (or member), keeps shared expense records attributed to the anonymized user, deletes their AI conversations, jobs, the plans they requested and their push devices, forfeits their credits, then deletes the Clerk user. Responds 502 with the summary if only the Clerk deletion failed; signing in again and repeating the call finishes it.",
+          "Anonymizes the local user (name becomes \"Deleted user\"; email, photo and password are erased, and the account can no longer sign in), deletes their messages, activity comments, checklist ticks and uploaded files, deletes trips where they are the only member, transfers ownership of shared trips to the longest-standing editor (or member), keeps shared expense records attributed to the anonymized user, deletes their AI conversations, jobs, the plans they requested and their push devices, and forfeits their credits. Existing session tokens stop working.",
         responses: {
           200: jsonResponse("Account deleted.", {
             type: "object",
@@ -273,10 +367,6 @@ Trip documents are stored as authenticated Cloudinary assets and have **no perma
                 },
               },
             },
-          }),
-          502: jsonResponse("Data deleted but the Clerk user could not be removed.", {
-            type: "object",
-            properties: { success: { type: "boolean" }, message: { type: "string" }, data: { type: "object" } },
           }),
           ...standardErrors,
         },
@@ -1683,16 +1773,16 @@ Trip documents are stored as authenticated Cloudinary assets and have **no perma
   },
   components: {
     securitySchemes: {
-      ClerkBearerAuth: {
+      BearerAuth: {
         type: "http",
         scheme: "bearer",
-        bearerFormat: "Clerk session JWT",
-        description: "Current Clerk session token from the frontend authentication SDK.",
+        bearerFormat: "JWT",
+        description: "Session token from POST /auth/login or POST /auth/register.",
       },
     },
     responses: {
       BadRequest: jsonResponse("Invalid input or request state.", schemaRef("Error")),
-      Unauthorized: jsonResponse("Missing or invalid Clerk authentication.", schemaRef("Error")),
+      Unauthorized: jsonResponse("Missing, invalid or expired session token.", schemaRef("Error")),
       Forbidden: jsonResponse("The user is not a trip member or lacks the required role.", schemaRef("Error")),
       NotFound: jsonResponse("Requested resource was not found.", schemaRef("Error")),
       ServerError: jsonResponse("Unexpected server error.", schemaRef("Error")),
@@ -2326,14 +2416,21 @@ Trip documents are stored as authenticated Cloudinary assets and have **no perma
           imageUrl: { type: "string", format: "uri" },
         },
       },
+      AuthSession: {
+        type: "object",
+        required: ["token", "user"],
+        properties: {
+          token: { type: "string", description: "Send as `Authorization: Bearer <token>`. Valid for 30 days." },
+          user: schemaRef("User"),
+        },
+      },
       User: {
         allOf: [
           schemaRef("UserSummary"),
           {
             type: "object",
-            required: ["clerkId", "email", "isActive", "createdAt", "updatedAt"],
+            required: ["email", "isActive", "createdAt", "updatedAt"],
             properties: {
-              clerkId: { type: "string" },
               isActive: { type: "boolean", default: true },
               createdAt: { type: "string", format: "date-time" },
               updatedAt: { type: "string", format: "date-time" },

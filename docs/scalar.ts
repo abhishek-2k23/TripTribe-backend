@@ -1,5 +1,5 @@
 import express from "express";
-import openApiDocument from "./openapi.js";
+import openApiDocument from "./openapi.ts";
 
 const router = express.Router();
 
