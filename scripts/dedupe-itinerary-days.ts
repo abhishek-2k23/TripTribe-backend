@@ -1,4 +1,4 @@
-// scripts/dedupe-itinerary-days.js
+// scripts/dedupe-itinerary-days.ts
 //
 // Merges itinerary days that forked, then adds the `{ trip, date }` unique index
 // (ai-plan §5.2, design.md D-013, D-062).
@@ -12,21 +12,21 @@
 // every section and activity onto it, and deletes the rest. Activities already carried over by a
 // `clientRef` are not copied twice.
 //
-//   node scripts/dedupe-itinerary-days.js            # report only, changes nothing
-//   node scripts/dedupe-itinerary-days.js --apply    # merge, then build the unique index
+//   node scripts/dedupe-itinerary-days.ts            # report only, changes nothing
+//   node scripts/dedupe-itinerary-days.ts --apply    # merge, then build the unique index
 
 import mongoose from "mongoose";
 import dotenv from "dotenv";
 
-import Itinerary from "../models/Itinerary.model.js";
-import { dayId, normalizeDayKey } from "../lib/itinerary.js";
+import Itinerary, { type ItineraryDocument } from "../models/Itinerary.model.ts";
+import { dayId, normalizeDayKey } from "../lib/itinerary.ts";
 
 dotenv.config();
 
 const apply = process.argv.includes("--apply");
 
 /** Everything in `extra` that the keeper doesn't already have, folded into the keeper's sections. */
-function mergeInto(keeper, extra) {
+function mergeInto(keeper: ItineraryDocument, extra: ItineraryDocument): number {
   const seenRefs = new Set(
     keeper.sections.flatMap((section) => section.activities.map((a) => a.clientRef).filter(Boolean))
   );
@@ -48,12 +48,14 @@ function mergeInto(keeper, extra) {
 }
 
 async function main() {
-  await mongoose.connect(process.env.MONGODB_URI);
+  const uri = process.env.MONGODB_URI;
+  if (!uri) throw new Error("MONGODB_URI is not set");
+  await mongoose.connect(uri);
 
   const days = await Itinerary.find({}).sort({ createdAt: 1 });
 
   // trip + calendar day → the documents claiming it, oldest first.
-  const groups = new Map();
+  const groups = new Map<string, ItineraryDocument[]>();
   for (const day of days) {
     const key = `${day.trip}|${dayId(day.date)}`;
     groups.set(key, [...(groups.get(key) ?? []), day]);
@@ -80,6 +82,7 @@ async function main() {
 
   for (const [, docs] of forked) {
     const [keeper, ...rest] = docs;
+    if (!keeper) continue;
     for (const extra of rest) movedActivities += mergeInto(keeper, extra);
     keeper.date = normalizeDayKey(keeper.date);
     await keeper.save();

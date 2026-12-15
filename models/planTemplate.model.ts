@@ -1,18 +1,18 @@
-// models/planTemplate.model.js
+// models/planTemplate.model.ts
 //
 // A pre-made itinerary people browse and clone into a real trip (ai-plan §2 row 5, §3.3). Templates
 // solve the cold start — a new user with no trips has something to look at on day one — and give
 // the AI planner a grounded starting point later.
 //
 // Days are relative ("day 2"), not dated; a clone lays them onto the dates the user picks. Places
-// are resolved to Google place IDs by scripts/seed-templates.js --resolve, never typed in by hand:
+// are resolved to Google place IDs by scripts/seed-templates.ts --resolve, never typed in by hand:
 // the same grounding rule as the AI planner (design.md D-037).
 
-import mongoose from "mongoose";
+import mongoose, { type HydratedDocument, type InferSchemaType } from "mongoose";
 
-import { THEMES } from "../lib/theme.js";
-
-const ACTIVITY_TYPES = ["Flight", "Hotel", "Food", "Sightseeing", "Activity", "Shopping", "Transport", "Other"];
+import { ACTIVITY_TYPES } from "../contract/itinerary.ts";
+import { TripTheme } from "../contract/places.ts";
+import { TEMPLATE_BUDGET_BANDS, TEMPLATE_SECTIONS } from "../contract/templates.ts";
 
 const placeSchema = new mongoose.Schema(
   {
@@ -32,7 +32,7 @@ const placeSchema = new mongoose.Schema(
 
 const templateActivitySchema = new mongoose.Schema(
   {
-    section: { type: String, enum: ["Morning", "Afternoon", "Evening", "Night"], required: true },
+    section: { type: String, enum: TEMPLATE_SECTIONS, required: true },
     time: { type: String, match: /^\d{2}:\d{2}$/ },
     title: { type: String, required: true },
     type: { type: String, enum: ACTIVITY_TYPES, default: "Activity" },
@@ -60,16 +60,23 @@ const planTemplateSchema = new mongoose.Schema(
     slug: { type: String, required: true, unique: true, match: /^[a-z0-9]+(?:-[a-z0-9]+)*$/ },
     title: { type: String, required: true },
     summary: String,
+    // A required single subdocument rather than a nested path, so its type isn't nullable.
     destination: {
-      name: { type: String, required: true },
-      query: String,
-      region: String,
-      country: { type: String, default: "India" },
-      place: { type: placeSchema, default: undefined },
+      type: new mongoose.Schema(
+        {
+          name: { type: String, required: true },
+          query: String,
+          region: String,
+          country: { type: String, default: "India" },
+          place: { type: placeSchema, default: undefined },
+        },
+        { _id: false }
+      ),
+      required: true,
     },
     days: { type: Number, required: true, min: 1, max: 30 },
     nights: { type: Number, min: 0 },
-    theme: { type: String, enum: THEMES, required: true },
+    theme: { type: String, enum: TripTheme.options, required: true },
     // A destination photo from Places, shown through the photo proxy with its attributions.
     heroImage: {
       type: new mongoose.Schema(
@@ -82,7 +89,7 @@ const planTemplateSchema = new mongoose.Schema(
       ),
       default: undefined,
     },
-    budgetBand: { type: String, enum: ["budget", "mid", "premium"], required: true },
+    budgetBand: { type: String, enum: TEMPLATE_BUDGET_BANDS, required: true },
     estCostPerPerson: Number, // INR on the ground, excluding travel to the destination
     bestMonths: [{ type: Number, min: 1, max: 12 }],
     tags: [String],
@@ -98,4 +105,8 @@ const planTemplateSchema = new mongoose.Schema(
 planTemplateSchema.index({ featured: 1, theme: 1 });
 planTemplateSchema.index({ published: 1, usageCount: -1 });
 
-export default mongoose.model("PlanTemplate", planTemplateSchema);
+export type PlanTemplateFields = InferSchemaType<typeof planTemplateSchema>;
+export type PlanTemplateDocument = HydratedDocument<PlanTemplateFields>;
+
+const PlanTemplate = mongoose.model("PlanTemplate", planTemplateSchema);
+export default PlanTemplate;

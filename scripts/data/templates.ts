@@ -3,7 +3,7 @@
  * browse and clone into a real trip.
  *
  * Activity places are NOT hard-coded to Google place IDs. Each activity carries
- * a `placeQuery` string, and `scripts/seed-templates.js --resolve` resolves it
+ * a `placeQuery` string, and `scripts/seed-templates.ts --resolve` resolves it
  * to a Google place ID via Places Text Search at seed time. The model/app never
  * invents place IDs.
  *
@@ -11,8 +11,56 @@
  * be reviewed before launch. Costs are rough INR per-person figures.
  */
 
+import type { ActivityType } from "../../contract/itinerary.ts";
+import type { TripTheme } from "../../contract/places.ts";
+import type { TemplateBudgetBand, TemplateSection } from "../../contract/templates.ts";
+
+/** One activity as the data file writes it; places are resolved later from `placeQuery`. */
+export interface TemplateActivityData {
+  section: TemplateSection;
+  time: string;
+  title: string;
+  type: ActivityType;
+  placeQuery: string;
+  durationMin: number;
+  estCost: number;
+  notes: string;
+}
+
+export interface TemplateDayData {
+  day: number;
+  title: string;
+  activities: TemplateActivityData[];
+}
+
+/** A template as the data file writes it: the PlanTemplate fields the seed script owns. */
+export interface TemplateData {
+  slug: string;
+  title: string;
+  summary: string;
+  destination: { name: string; query: string; region: string; country: string };
+  days: number;
+  nights: number;
+  theme: TripTheme;
+  budgetBand: TemplateBudgetBand;
+  estCostPerPerson: number;
+  bestMonths: number[];
+  tags: string[];
+  featured: boolean;
+  itinerary: TemplateDayData[];
+}
+
 // Builds one activity object with the exact PlanTemplate activity shape.
-const act = (section, time, title, type, placeQuery, durationMin, estCost, notes) => ({
+const act = (
+  section: TemplateSection,
+  time: string,
+  title: string,
+  type: ActivityType,
+  placeQuery: string,
+  durationMin: number,
+  estCost: number,
+  notes: string,
+): TemplateActivityData => ({
   section,
   time,
   title,
@@ -23,7 +71,7 @@ const act = (section, time, title, type, placeQuery, durationMin, estCost, notes
   notes,
 });
 
-export const TEMPLATES = [
+export const TEMPLATES: TemplateData[] = [
   // ---------------------------------------------------------------- Goa
   {
     slug: "goa-4-days-beaches-and-old-goa",
